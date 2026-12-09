@@ -41,6 +41,9 @@ type Options struct {
 	DisableDirect bool
 	// FeishuWebhookFile 可选飞书 Webhook 凭据文件路径（如 systemd LoadCredential），数据库未填写 webhook_url 时自动生效且不落盘。
 	FeishuWebhookFile string
+	// SolverDefaults 首次启动（库里还没保存过设置）时的求解服务地址，非空字段覆盖内置默认；
+	// Docker 部署经环境变量传入，之后以界面保存的设置为准。
+	SolverDefaults SolverSettings
 }
 
 // Engine 见包说明。
@@ -61,6 +64,7 @@ type Engine struct {
 	// 锁顺序：docMu → mu，反之不允许。
 	mu       sync.RWMutex
 	settings Settings
+	defaults SolverSettings
 	flare    *fetch.FlareSolverrClient
 	solver   solver.Solver
 	sites    map[string]*siteRunner
@@ -93,6 +97,7 @@ func New(options Options) (*Engine, error) {
 	reg := egress.NewRegistry(direct, httpTimeout, health)
 	reg.SetAllowDirect(!options.DisableDirect)
 	engine := &Engine{
+		defaults:          options.SolverDefaults,
 		store:             options.Store,
 		log:               logger,
 		bus:               NewBus(),
@@ -128,6 +133,7 @@ func (e *Engine) Hub() *notify.Hub { return e.hub }
 func (e *Engine) Start(ctx context.Context) error {
 	e.rootCtx, e.cancel = context.WithCancel(ctx)
 	settings := DefaultSettings()
+	settings.Solver = settings.Solver.overlay(e.defaults)
 	if err := e.store.GetSetting(ctx, SettingsKey, &settings); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("load settings: %w", err)
 	} else if errors.Is(err, store.ErrNotFound) && e.feishuWebhookFile != "" {

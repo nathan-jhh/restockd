@@ -135,6 +135,11 @@ func run(logger *slog.Logger, cfg runConfig) error {
 		PublicURL:         cfg.publicURL,
 		DisableDirect:     cfg.disableDirect,
 		FeishuWebhookFile: cfg.feishuWebhookFile,
+		SolverDefaults: engine.SolverSettings{
+			FlareSolverrURL: os.Getenv("RESTOCKD_FLARESOLVERR_URL"),
+			ExternalURL:     os.Getenv("RESTOCKD_SOLVER_URL"),
+			ExternalToken:   os.Getenv("RESTOCKD_SOLVER_TOKEN"),
+		},
 	})
 	if err != nil {
 		return err
