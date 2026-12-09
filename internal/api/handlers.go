@@ -624,7 +624,9 @@ func (s *Server) handleCancelChallenge(w http.ResponseWriter, r *http.Request) {
 // ---- settings ----
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Settings().Redacted())
+	settings := s.engine.Settings().Redacted()
+	settings.DirectDisabled = s.engine.DirectDisabled()
+	writeJSON(w, http.StatusOK, settings)
 }
 
 // handlePutSettings 整体覆盖；打码字段原样传回表示不修改。

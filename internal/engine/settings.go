@@ -36,6 +36,10 @@ type Settings struct {
 	Egress       egress.Settings       `json:"egress"`
 	Orders       OrderSettings         `json:"orders"`
 	NotifyEvents []string              `json:"notify_events"`
+	// NotifyEgress Telegram / Bark 发送用的代理出口 ID（homelab fork）；空为直连。飞书、邮件始终直连（国内服务）。
+	NotifyEgress string `json:"notify_egress,omitempty"`
+	// DirectDisabled 只读：服务是否以 -disable-direct 运行（GET 时由 API 填写，保存时忽略）。
+	DirectDisabled bool `json:"direct_disabled,omitempty"`
 }
 
 // SolverSettings 验证码求解设置。
@@ -225,7 +229,11 @@ func (e *Engine) Settings() Settings {
 // SaveSettings 还原打码密钥、校验、持久化并应用；删除的代理同时从各站点出口列表中移除。
 func (e *Engine) SaveSettings(ctx context.Context, incoming Settings) error {
 	settings := incoming.withSecretsFrom(e.Settings())
+	settings.DirectDisabled = false
 	if err := settings.Validate(); err != nil {
+		return err
+	}
+	if err := e.validateEgressPolicy(settings); err != nil {
 		return err
 	}
 	if err := e.store.PutSetting(ctx, SettingsKey, settings); err != nil {

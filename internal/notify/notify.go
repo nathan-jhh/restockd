@@ -464,6 +464,10 @@ type Settings struct {
 	Bark     BarkConfig
 	Feishu   FeishuConfig
 	Events   []string
+	// OverseasClient Telegram / Bark 发送用的 HTTP 客户端（经代理出口，homelab fork）；nil 时用默认直连客户端。
+	OverseasClient *http.Client
+	// RequireOverseasProxy 仅代理策略：没有 OverseasClient 时 Telegram / Bark 视为未配置、不发送，避免直连。
+	RequireOverseasProxy bool
 }
 
 // 通道状态（Hub.Channels）。
@@ -501,9 +505,10 @@ func (h *Hub) Apply(settings Settings) {
 			notifiers = append(notifiers, notifier)
 		}
 	}
-	add(settings.Telegram.Enabled, settings.Telegram.ready(), &Telegram{Config: settings.Telegram})
+	overseasOK := settings.OverseasClient != nil || !settings.RequireOverseasProxy
+	add(settings.Telegram.Enabled, settings.Telegram.ready() && overseasOK, &Telegram{Config: settings.Telegram, Client: settings.OverseasClient})
 	add(settings.Email.Enabled, settings.Email.ready(), &Email{Config: settings.Email})
-	add(settings.Bark.Enabled, settings.Bark.ready(), &Bark{Config: settings.Bark})
+	add(settings.Bark.Enabled, settings.Bark.ready() && overseasOK, &Bark{Config: settings.Bark, Client: settings.OverseasClient})
 	add(settings.Feishu.Enabled, settings.Feishu.ready(), &Feishu{Config: settings.Feishu})
 	h.set(notifiers, settings.Events, channels)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,7 +24,14 @@ type FlareSolverrClient struct {
 	maxTimeout time.Duration
 	// sem 并发闸门（默认 1）：防止多站点同时唤醒拉起多个 Chromium 实例导致低内存主机 OOM。
 	sem chan struct{}
+	// RequireProxy 仅代理策略（homelab fork）：proxyURL 为空时拒绝，不让 FlareSolverr 的浏览器直连。
+	RequireProxy bool
+	// OnProxyMissing 拦截时回调（engine 用来计数），可为 nil。
+	OnProxyMissing func()
 }
+
+// ErrFlareProxyRequired 仅代理策略下，交给 FlareSolverr 的请求没有代理地址。
+var ErrFlareProxyRequired = errors.New("flaresolverr: proxy required (direct egress disabled)")
 
 // NewFlareSolverrClient endpoint 形如 http://127.0.0.1:8191；默认串行（maxConcurrent=1）。
 func NewFlareSolverrClient(endpoint string, maxTimeout time.Duration) *FlareSolverrClient {
@@ -104,6 +112,12 @@ type flareResponse struct {
 // JSON 请求返回错误，调用方应先用 GET 过质询、再用普通客户端重发（见 egress.Client）。
 // 连不上 FlareSolverr 等错误不包装原始网络错误，避免被出口层误判为出口故障。
 func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Request, proxyURL string) (*Response, error) {
+	if c.RequireProxy && strings.TrimSpace(proxyURL) == "" {
+		if c.OnProxyMissing != nil {
+			c.OnProxyMissing()
+		}
+		return nil, fmt.Errorf("%s: %w", req.URL, ErrFlareProxyRequired)
+	}
 	if req.JSON != nil {
 		return nil, fmt.Errorf("flaresolverr: json body not supported")
 	}

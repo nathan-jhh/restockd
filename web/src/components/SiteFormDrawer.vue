@@ -45,7 +45,7 @@ const capabilityLabels: Record<keyof ProviderMeta['capabilities'], string> = {
   stock_needs_login: '库存需登录',
 }
 
-const props = defineProps<{ show: boolean; site?: Site | null; proxies: EgressProxy[] }>()
+const props = defineProps<{ show: boolean; site?: Site | null; proxies: EgressProxy[]; directDisabled?: boolean }>()
 const emit = defineEmits<{ (e: 'update:show', value: boolean): void }>()
 
 const message = useMessage()
@@ -73,7 +73,7 @@ function emptyInput(): SiteInput {
 const selectedProvider = computed<ProviderMeta | undefined>(() => providerOf(form.value.kind))
 const minInterval = computed<number>(() => selectedProvider.value?.min_interval_sec || 1)
 const providerOptions = computed<SelectOption[]>(() => providers.value.map((item) => ({ label: `${item.name}（${item.kind}）`, value: item.kind })))
-const egressSelectOptions = computed(() => egressOptions(props.proxies))
+const egressSelectOptions = computed(() => egressOptions(props.proxies, props.directDisabled))
 const accountOptions = computed<SelectOption[]>(() =>
   siteAccounts.value.map((item) => ({ label: item.identity ? `${item.label}（${item.identity}）` : item.label, value: item.id })),
 )
@@ -185,7 +185,7 @@ const submit = async () => {
         <n-form-item label="抓取方式">
           <n-radio-group v-model:value="form.fetch_mode">
             <n-space vertical :size="4">
-              <n-radio value="direct">直连</n-radio>
+              <n-radio value="direct">HTTP 客户端（经下方出口）</n-radio>
               <n-radio value="flaresolverr">FlareSolverr 浏览器代理（Cloudflare 站点）</n-radio>
             </n-space>
           </n-radio-group>

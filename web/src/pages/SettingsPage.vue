@@ -91,7 +91,7 @@ onMounted(() => {
         <EmailCard v-model="form.email" />
         <BarkCard v-model="form.bark" />
         <SolverCard v-model="form.solver" />
-        <EgressCard v-model="form.egress" :test="testEgress" />
+        <EgressCard v-model="form.egress" v-model:notify-egress="form.notify_egress" :direct-disabled="form.direct_disabled" :test="testEgress" />
         <PollingCard v-model="form.polling" />
         <OrdersCard v-model="form.orders" />
 

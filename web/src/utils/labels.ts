@@ -48,7 +48,7 @@ export const eventMeta: Record<EventType, TagMeta> = {
 }
 
 export const fetchModeMeta: Record<FetchMode, TagMeta> = {
-  direct: { label: '直连', type: 'default' },
+  direct: { label: 'HTTP 客户端', type: 'default' },
   flaresolverr: { label: 'FlareSolverr', type: 'info' },
 }
 

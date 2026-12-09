@@ -37,6 +37,9 @@ func (e *Engine) SaveSite(ctx context.Context, site domain.Site) (domain.Site, e
 	if site.FetchMode == "" {
 		site.FetchMode = meta.DefaultFetch
 	}
+	if err := e.validateSiteEgress(site.Egress); err != nil {
+		return domain.Site{}, err
+	}
 	if site.ID == "" {
 		site.ID = newID()
 	}

@@ -5,10 +5,10 @@ import type { EgressProxy } from '@/api/types'
 export const DIRECT_EGRESS_ID = 'direct'
 export const DIRECT_EGRESS_LABEL = '直连'
 
-// 优先级选择框的选项：直连 + 已登记代理（停用的不可选）
-export function egressOptions(proxies: readonly EgressProxy[]): SelectOption[] {
+// 优先级选择框的选项：直连 + 已登记代理（停用的不可选）；服务端禁用直连（-disable-direct）时不提供直连
+export function egressOptions(proxies: readonly EgressProxy[], directDisabled = false): SelectOption[] {
   return [
-    { label: '直连（本服务器出口）', value: DIRECT_EGRESS_ID },
+    ...(directDisabled ? [] : [{ label: '直连（本服务器出口）', value: DIRECT_EGRESS_ID }]),
     ...proxies
       .filter((proxy) => proxy.id)
       .map((proxy) => ({ label: proxy.name || proxy.id, value: proxy.id, disabled: !proxy.enabled })),

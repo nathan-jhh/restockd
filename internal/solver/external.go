@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"time"
+
+	"github.com/genguzzz/restockd/internal/egress"
 
 	"github.com/genguzzz/restockd/internal/fetch"
 )
@@ -28,7 +31,13 @@ type ExternalSolver struct {
 	Token    string
 	Kinds    []Kind
 	Client   *http.Client
+	// RequireProxy 仅代理策略（homelab fork）：需要联网的验证码（非图片）没有出口代理时不发给求解服务，
+	// 否则求解服务的浏览器会直连。
+	RequireProxy bool
 }
+
+// ErrProxyRequired 仅代理策略下，需要联网的验证码没有带出口代理。
+var ErrProxyRequired = errors.New("external solver: proxy required (direct egress disabled)")
 
 // Name 实现 Solver。
 func (s *ExternalSolver) Name() string { return "external" }
@@ -47,6 +56,10 @@ type externalResponse struct {
 
 // Solve 实现 Solver。
 func (s *ExternalSolver) Solve(ctx context.Context, challenge Challenge) (Solution, error) {
+	if s.RequireProxy && challenge.Proxy == "" && challenge.Kind != KindImage {
+		egress.CountProxyMissing()
+		return Solution{}, fmt.Errorf("%s on %s: %w", challenge.Kind, challenge.PageURL, ErrProxyRequired)
+	}
 	payload := map[string]any{"kind": string(challenge.Kind), "site_key": challenge.SiteKey, "page_url": challenge.PageURL, "action": challenge.Action}
 	if challenge.Invisible {
 		payload["invisible"] = true

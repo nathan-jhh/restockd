@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/genguzzz/restockd/internal/egress"
 	"github.com/genguzzz/restockd/internal/engine"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/store"
@@ -245,6 +246,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"enabled_sites":   enabled,
 		"failing_sites":   failing,
 		"direct_disabled": s.engine.DirectDisabled(),
+		"egress_ready":    s.engine.EgressReady(),
+		"egress_guards":   egress.Guards(),
 	})
 }
 

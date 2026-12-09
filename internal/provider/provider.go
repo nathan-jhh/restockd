@@ -118,6 +118,12 @@ type proxyHinter interface {
 	ProxyFor(rawURL string) string
 }
 
+// proxyRouter 能报告出口、并在拿不到可用出口时报错的 Client（egress.Client，homelab fork）。
+// 空串只在出口确实是直连时出现；出口全部冷却、仅代理却挑到直连时返回错误，绝不悄悄直连。
+type proxyRouter interface {
+	ProxyRoute(rawURL string) (string, error)
+}
+
 // Solve 交给 env.Solver 求解验证码：补上站点、账号与当前出口代理，求解结果附带的 Cookie / UA 写回会话。
 func (env Env) Solve(ctx context.Context, challenge solver.Challenge) (solver.Solution, error) {
 	if env.Solver == nil {
@@ -125,8 +131,17 @@ func (env Env) Solve(ctx context.Context, challenge solver.Challenge) (solver.So
 	}
 	challenge.SiteID = env.Site.ID
 	challenge.AccountID = env.AccountID()
-	if hint, ok := env.Client.(proxyHinter); ok && challenge.Proxy == "" {
-		challenge.Proxy = hint.ProxyFor(challenge.PageURL)
+	if challenge.Proxy == "" && challenge.Kind != solver.KindImage {
+		// 图片验证码在求解服务本地识别、不联网，不需要出口；其余类型要在提交表单的同一出口上生成 token。
+		if router, ok := env.Client.(proxyRouter); ok {
+			proxy, err := router.ProxyRoute(challenge.PageURL)
+			if err != nil {
+				return solver.Solution{}, fmt.Errorf("solve %s: %w", challenge.Kind, err)
+			}
+			challenge.Proxy = proxy
+		} else if hint, ok := env.Client.(proxyHinter); ok {
+			challenge.Proxy = hint.ProxyFor(challenge.PageURL)
+		}
 	}
 	solution, err := env.Solver.Solve(ctx, challenge)
 	if err != nil {

@@ -35,6 +35,9 @@ describe('egress', () => {
       { label: 'p2', value: 'p2', disabled: true },
     ])
   })
+  it('omits direct when the server disables it', () => {
+    expect(egressOptions(proxies, true).map((item) => item.value)).toEqual(['p1', 'p2'])
+  })
   it('labels ids', () => {
     expect(egressLabel(DIRECT_EGRESS_ID, proxies)).toBe('直连')
     expect(egressLabel('p1', proxies)).toBe('dmit LA')

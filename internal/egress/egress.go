@@ -62,6 +62,8 @@ type Route struct {
 	Chrome fetch.Client
 	// Proxy 代理地址，直连为空；浏览器回落经同一代理，连接失败按它区分是代理还是目标站点的问题。
 	Proxy string
+	// Direct 是否内置直连出口（不靠 Proxy 是否为空来判断）。
+	Direct bool
 }
 
 // Pool 出口来源。preferred 为站点指定的出口 ID 优先级（空表示用默认）；返回按优先级排列的可用出口。
@@ -172,6 +174,7 @@ func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 		}
 		seen[id] = true
 		if id == Direct && !allowDirect {
+			guardDirectRefused.Add(1)
 			continue
 		}
 		route, ok, err := r.route(id)
@@ -195,7 +198,7 @@ func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 }
 
 func (r *Registry) directRoute() Route {
-	return Route{ID: Direct, Name: "直连", Client: r.direct, Chrome: r.chromeDirect}
+	return Route{ID: Direct, Name: "直连", Client: r.direct, Chrome: r.chromeDirect, Direct: true}
 }
 
 // Route 单个出口（测试连通性用）。
@@ -342,6 +345,8 @@ type Client struct {
 	Browser Browser
 	// RateLimitCooldown 429 未带 Retry-After 时的冷却，0 为 1 小时（见 provider.Meta.RateLimitCooldown）。
 	RateLimitCooldown time.Duration
+	// RequireProxy 仅代理策略（-disable-direct）：交给浏览器、求解服务的请求必须带代理地址，否则拒绝。
+	RequireProxy bool
 }
 
 // Do 实现 fetch.Client。
@@ -383,15 +388,11 @@ func (c *Client) Do(ctx context.Context, session *fetch.Session, req *fetch.Requ
 	return resp, err
 }
 
-// ProxyFor 对 rawURL 的请求接下来会用的出口代理（第一个未冷却的出口；直连为空串）。
-// 验证码求解服务据此走同一出口：有的站点只认生成 token 与提交表单来自同一 IP。
+// ProxyFor 对 rawURL 的请求接下来会用的出口代理（直连为空串）；出错（全部冷却、仅代理却挑到直连）也返回空串。
+// 只为兼容旧调用方保留；新代码用 ProxyRoute，空串不能当作「直连」。
 func (c *Client) ProxyFor(rawURL string) string {
-	for _, route := range c.Routes {
-		if c.Health.Cooling(c.SiteID, route.ID, rawURL) <= 0 {
-			return route.Proxy
-		}
-	}
-	return ""
+	proxy, _ := c.ProxyRoute(rawURL)
+	return proxy
 }
 
 // cfClearance Cloudflare 过质询后下发的放行 Cookie（绑定出口 IP 与 UA）。
@@ -414,6 +415,11 @@ func (c *Client) attempt(ctx context.Context, session *fetch.Session, req *fetch
 	}
 	if c.Browser == nil || !fetch.IsChallenge(err) {
 		return resp, err
+	}
+	if c.RequireProxy && route.Proxy == "" {
+		guardProxyMissing.Add(1)
+		c.logWarn("egress guard: browser fallback without proxy refused", "site", c.SiteID, "route", route.ID, "url", req.URL)
+		return nil, fmt.Errorf("browser fallback via %s: %w", route.ID, ErrProxyRequired)
 	}
 	if req.JSON == nil && len(req.Header) == 0 && (req.Method == "" || req.Method == http.MethodGet || req.Method == http.MethodPost) {
 		return c.Browser.Do(ctx, session, req, route.Proxy)

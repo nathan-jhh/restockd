@@ -124,7 +124,7 @@ func (e *Engine) Bus() *Bus { return e.bus }
 func (e *Engine) Broker() *solver.ManualBroker { return e.broker }
 
 // DirectDisabled 返回是否全局禁用了内置直连出口。
-func (e *Engine) DirectDisabled() bool { return e.disableDirect }
+func (e *Engine) DirectDisabled() bool { return e.proxyOnly() }
 
 // Hub 通知分发器（测试中替换通知通道）。
 func (e *Engine) Hub() *notify.Hub { return e.hub }
@@ -141,6 +141,9 @@ func (e *Engine) Start(ctx context.Context) error {
 		settings.Feishu.Enabled = true
 	}
 	e.ApplySettings(settings)
+	if !e.EgressReady() {
+		e.log.Error("direct egress disabled but no enabled proxy in default egress list: every site will fail until one is configured")
+	}
 	sites, err := e.store.ListSites(ctx)
 	if err != nil {
 		return err
@@ -200,15 +203,18 @@ func (e *Engine) ApplySettings(settings Settings) {
 			e.log.Warn("read feishu webhook file", "err", err)
 		}
 	}
-	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents})
+	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents,
+		OverseasClient: notifyClient(settings), RequireOverseasProxy: e.proxyOnly()})
 	e.broker.SetTimeout(settings.Solver.manualTimeout())
 	var flare *fetch.FlareSolverrClient
 	chain := solver.Chain{}
 	if settings.Solver.ExternalURL != "" {
-		chain = append(chain, &solver.ExternalSolver{Endpoint: settings.Solver.ExternalURL, Token: settings.Solver.ExternalToken})
+		chain = append(chain, &solver.ExternalSolver{Endpoint: settings.Solver.ExternalURL, Token: settings.Solver.ExternalToken, RequireProxy: e.proxyOnly()})
 	}
 	if settings.Solver.FlareSolverrURL != "" {
 		flare = fetch.NewFlareSolverrClient(settings.Solver.FlareSolverrURL, flareTimeout)
+		flare.RequireProxy = e.proxyOnly()
+		flare.OnProxyMissing = egress.CountProxyMissing
 	}
 	chain = append(chain, e.broker)
 	e.mu.Lock()
@@ -232,7 +238,7 @@ func (e *Engine) clientFor(site domain.Site) fetch.Client {
 	if err != nil {
 		return errClient{err: err}
 	}
-	client := &egress.Client{SiteID: site.ID, Routes: routes, Health: e.egressHealth, Log: e.log}
+	client := &egress.Client{SiteID: site.ID, Routes: routes, Health: e.egressHealth, Log: e.log, RequireProxy: e.proxyOnly()}
 	if meta, ok := provider.Lookup(site.Kind); ok {
 		client.RateLimitCooldown = meta.RateLimitCooldown // 站点 429 无 Retry-After 时的冷却（usvps24 封禁约 6 小时）
 	}

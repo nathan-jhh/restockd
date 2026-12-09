@@ -11,13 +11,16 @@ import { removeById, upsertById } from '@/utils/list'
 
 const model = defineModel<Settings['egress']>({ required: true })
 // 由页面实现：先保存未保存的修改再测试，失败返回 null（错误已提示）
-const props = defineProps<{ test: (id: string) => Promise<EgressTestResult | null> }>()
+const props = defineProps<{ test: (id: string) => Promise<EgressTestResult | null>; directDisabled?: boolean }>()
+// Telegram / Bark 走的出口（代理 ID，空 = 直连）
+const notifyEgress = defineModel<string | undefined>('notifyEgress')
 
 const dialog = useDialog()
 const { sites } = useSites()
 const { isBusy, track } = useBusy()
 const results = ref<Record<string, EgressTestResult>>({})
-const options = computed(() => egressOptions(model.value.proxies))
+const options = computed(() => egressOptions(model.value.proxies, props.directDisabled))
+const notifyOptions = computed(() => egressOptions(model.value.proxies, props.directDisabled))
 
 const runTest = async (id: string) => {
   const result = await track(id, () => props.test(id))
@@ -55,11 +58,14 @@ const remove = (proxy: EgressProxy) => {
 <template>
   <n-card title="出口" size="small">
     <n-alert type="default" :show-icon="false" class="card-note">
-      站点按优先级使用出口（直连也是一个出口）：连接失败或被站点限流（429）时自动换下一个，并暂时冷却出问题的出口
+      站点按优先级使用出口<template v-if="!directDisabled">（直连也是一个出口）</template>：连接失败或被站点限流（429）时自动换下一个，并暂时冷却出问题的出口
       （限流只对被限的页面生效）。下单等非幂等请求只在连接未建立时换出口，避免重复提交。站点可在「站点 → 出口优先级」单独指定。
+      <template v-if="directDisabled">本服务以 -disable-direct 启动：直连已禁用，所有出口冷却时直接放弃本轮，不会退回直连。</template>
     </n-alert>
     <div class="proxies">
-      <EgressRow builtin :testing="isBusy(DIRECT_EGRESS_ID)" :result="results[DIRECT_EGRESS_ID]" @test="runTest(DIRECT_EGRESS_ID)" />
+      <EgressRow
+        v-if="!directDisabled"
+        builtin :testing="isBusy(DIRECT_EGRESS_ID)" :result="results[DIRECT_EGRESS_ID]" @test="runTest(DIRECT_EGRESS_ID)" />
       <EgressRow
         v-for="item in model.proxies"
         :key="item.id"
@@ -75,8 +81,22 @@ const remove = (proxy: EgressProxy) => {
       </div>
     </div>
     <n-form label-placement="top" size="small" style="margin-top: 12px">
-      <n-form-item label="默认出口优先级" feedback="未单独指定出口的站点使用；按选择顺序排优先级，留空即只用直连">
-        <n-select v-model:value="model.default" multiple :options="options" placeholder="直连" />
+      <n-form-item
+        label="默认出口优先级"
+        :feedback="directDisabled ? '未单独指定出口的站点使用；按选择顺序排优先级，至少选一个代理' : '未单独指定出口的站点使用；按选择顺序排优先级，留空即只用直连'"
+      >
+        <n-select v-model:value="model.default" multiple :options="options" :placeholder="directDisabled ? '请选择代理出口' : '直连'" />
+      </n-form-item>
+      <n-form-item
+        label="通知出口"
+        :feedback="directDisabled ? 'Telegram / Bark 经此出口发送（启用它们时必填）；飞书、邮件始终直连' : 'Telegram / Bark 经此出口发送，留空直连；飞书、邮件始终直连'"
+      >
+        <n-select
+          v-model:value="notifyEgress"
+          clearable
+          :options="notifyOptions.filter((item) => item.value !== DIRECT_EGRESS_ID)"
+          :placeholder="directDisabled ? '未指定（Telegram / Bark 不发送）' : '直连'"
+        />
       </n-form-item>
     </n-form>
   </n-card>

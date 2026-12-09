@@ -384,6 +384,10 @@ export interface Settings {
   /** 下单标记有效期（小时），同时是手动锁单的防重复窗口 */
   orders: { mark_hours: number }
   notify_events: EventType[]
+  /** Telegram / Bark 等海外通知走的出口（代理 ID）；空 = 直连。禁用直连时启用这些渠道必须指定 */
+  notify_egress?: string
+  /** 只读：服务端以 -disable-direct 启动，直连出口不可用 */
+  direct_disabled?: boolean
 }
 
 export interface EgressProxy {

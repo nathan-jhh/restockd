@@ -15,10 +15,14 @@ const act = useAction()
 const { sites, loading, reload } = useSites()
 const { providers, providerOf } = useProviders()
 const proxies = ref<EgressProxy[]>([])
+const directDisabled = ref(false)
 
 const loadProxies = async () => {
   const settings = await act(() => settingsApi.get())
-  if (settings) proxies.value = settings.egress.proxies
+  if (settings) {
+    proxies.value = settings.egress.proxies
+    directDisabled.value = settings.direct_disabled === true
+  }
 }
 
 const refresh = () => {
@@ -67,6 +71,6 @@ onMounted(() => {
       </div>
     </n-spin>
 
-    <SiteFormDrawer v-model:show="drawerVisible" :site="editing" :proxies="proxies" />
+    <SiteFormDrawer v-model:show="drawerVisible" :site="editing" :proxies="proxies" :direct-disabled="directDisabled" />
   </div>
 </template>
