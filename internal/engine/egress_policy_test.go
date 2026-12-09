@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -104,5 +105,52 @@ func TestEgressPolicyAllowDirectUnchanged(t *testing.T) {
 	}
 	if e.DirectDisabled() || !e.EgressReady() {
 		t.Fatal("allow-direct engine")
+	}
+}
+
+// homelab fork：数据库未填 bot_token 时从凭据文件读取，且不写回设置。
+func TestTelegramTokenFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "telegram-token")
+	if err := os.WriteFile(tokenFile, []byte("123:abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	e, err := New(Options{Store: st, DisableDirect: true, TelegramTokenFile: tokenFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Stop)
+	s := nodeSettings(e)
+	s.Telegram = notify.TelegramConfig{Enabled: true, ChatID: "42"}
+	s.NotifyEgress = "r3s-n01"
+	if err := e.SaveSettings(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.Hub().Channels()["telegram"]; got != notify.ChannelOK {
+		t.Fatalf("telegram channel = %q, want ok", got)
+	}
+	if got := e.Settings().Telegram.BotToken; got != "" {
+		t.Fatalf("token leaked into settings: %q", got)
+	}
+	var stored Settings
+	if err := st.GetSetting(ctx, SettingsKey, &stored); err != nil || stored.Telegram.BotToken != "" {
+		t.Fatalf("stored token = %q err=%v", stored.Telegram.BotToken, err)
+	}
+	// 凭据文件缺失时通道为未配置，不报错。
+	if err := os.Remove(tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	e.ApplySettings(e.Settings())
+	if got := e.Hub().Channels()["telegram"]; got != notify.ChannelNotConfigured {
+		t.Fatalf("missing file: telegram channel = %q", got)
 	}
 }

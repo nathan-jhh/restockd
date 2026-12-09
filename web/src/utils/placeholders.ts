@@ -6,6 +6,7 @@ export const URL_TEXT = {
   site: 'https://example.com',
   proxy: 'socks5://127.0.0.1:1080 或 http://user:pass@host:port',
   telegramApi: 'https://api.telegram.org',
+  telegramTokenHelp: '若服务端配置了凭据文件（LoadCredential），此处留空即自动使用',
   barkDevice: 'https://bark.example.com/xxxxxxxx',
   barkHelp: 'Bark App 里复制的 https://<服务器>/<设备 Key>，多台设备用逗号或换行分隔',
   barkIcon: 'https://example.com/icon.png',

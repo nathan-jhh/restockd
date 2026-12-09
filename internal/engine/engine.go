@@ -41,6 +41,8 @@ type Options struct {
 	DisableDirect bool
 	// FeishuWebhookFile 可选飞书 Webhook 凭据文件路径（如 systemd LoadCredential），数据库未填写 webhook_url 时自动生效且不落盘。
 	FeishuWebhookFile string
+	// TelegramTokenFile 可选 Telegram Bot Token 凭据文件路径（homelab fork），数据库未填写 bot_token 时自动生效且不落盘。
+	TelegramTokenFile string
 	// SolverDefaults 首次启动（库里还没保存过设置）时的求解服务地址，非空字段覆盖内置默认；
 	// Docker 部署经环境变量传入，之后以界面保存的设置为准。
 	SolverDefaults SolverSettings
@@ -56,6 +58,7 @@ type Engine struct {
 	publicURL         string
 	disableDirect     bool
 	feishuWebhookFile string
+	telegramTokenFile string
 
 	// egress 出口登记表（直连 + 设置里的代理）与共享冷却状态。
 	egress       *egress.Registry
@@ -109,6 +112,7 @@ func New(options Options) (*Engine, error) {
 		publicURL:         strings.TrimRight(options.PublicURL, "/"),
 		disableDirect:     options.DisableDirect,
 		feishuWebhookFile: strings.TrimSpace(options.FeishuWebhookFile),
+		telegramTokenFile: strings.TrimSpace(options.TelegramTokenFile),
 		egress:            reg,
 		egressHealth:      health,
 		sites:             map[string]*siteRunner{},
@@ -206,7 +210,15 @@ func (e *Engine) ApplySettings(settings Settings) {
 			e.log.Warn("read feishu webhook file", "err", err)
 		}
 	}
-	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents,
+	telegramCfg := settings.Telegram
+	if telegramCfg.BotToken == "" && e.telegramTokenFile != "" {
+		if raw, err := os.ReadFile(e.telegramTokenFile); err == nil {
+			telegramCfg.BotToken = strings.TrimSpace(string(raw))
+		} else {
+			e.log.Warn("read telegram token file", "err", err)
+		}
+	}
+	e.hub.Apply(notify.Settings{Telegram: telegramCfg, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents,
 		OverseasClient: notifyClient(settings), RequireOverseasProxy: e.proxyOnly()})
 	e.broker.SetTimeout(settings.Solver.manualTimeout())
 	e.mu.RLock()

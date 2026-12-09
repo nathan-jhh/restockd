@@ -14,7 +14,7 @@ const model = defineModel<Settings['telegram']>({ required: true })
       <n-switch v-model:value="model.enabled" />
     </template>
     <n-form label-placement="top" size="small">
-      <n-form-item label="Bot Token">
+      <n-form-item label="Bot Token" :feedback="URL_TEXT.telegramTokenHelp">
         <SecretInput v-model:value="model.bot_token" placeholder="123456:ABC-DEF..." />
       </n-form-item>
       <n-form-item label="Chat ID" feedback="个人或群组 ID，可通过 @userinfobot 获取">

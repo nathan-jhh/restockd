@@ -34,6 +34,7 @@ type runConfig struct {
 	publicURL          string
 	passwordFile       string
 	feishuWebhookFile  string
+	telegramTokenFile  string
 	disableDirect      bool
 	seed               bool
 	stockWriteInterval time.Duration
@@ -45,6 +46,7 @@ func main() {
 	publicURL := flag.String("public-url", os.Getenv("RESTOCKD_PUBLIC_URL"), "对外访问地址，用于通知中的链接")
 	passwordFile := flag.String("password-file", os.Getenv("RESTOCKD_PASSWORD_FILE"), "管理员密码文件路径（如 systemd LoadCredential），优先于 RESTOCKD_PASSWORD")
 	feishuWebhookFile := flag.String("feishu-webhook-file", os.Getenv("RESTOCKD_FEISHU_WEBHOOK_FILE"), "飞书 Webhook 凭据文件路径（不落库，界面留空时生效）")
+	telegramTokenFile := flag.String("telegram-token-file", os.Getenv("RESTOCKD_TELEGRAM_TOKEN_FILE"), "Telegram Bot Token 凭据文件路径（不落库，界面留空时生效）")
 	disableDirect := flag.Bool("disable-direct", envBool("RESTOCKD_DISABLE_DIRECT"), "全局禁用内置 direct 出口（强制所有站点经代理出口）")
 	stockWriteInterval := flag.Duration("stock-write-interval", envDuration("RESTOCKD_STOCK_WRITE_INTERVAL", 0), "在售期 last_seen_at 落盘最小间隔（如 15m，0 为每次轮询都写）")
 	debug := flag.Bool("debug", os.Getenv("RESTOCKD_DEBUG") == "1", "调试日志")
@@ -61,6 +63,7 @@ func main() {
 		publicURL:          *publicURL,
 		passwordFile:       *passwordFile,
 		feishuWebhookFile:  *feishuWebhookFile,
+		telegramTokenFile:  *telegramTokenFile,
 		disableDirect:      *disableDirect,
 		seed:               *seed,
 		stockWriteInterval: *stockWriteInterval,
@@ -135,6 +138,7 @@ func run(logger *slog.Logger, cfg runConfig) error {
 		PublicURL:         cfg.publicURL,
 		DisableDirect:     cfg.disableDirect,
 		FeishuWebhookFile: cfg.feishuWebhookFile,
+		TelegramTokenFile: cfg.telegramTokenFile,
 		SolverDefaults: engine.SolverSettings{
 			FlareSolverrURL: os.Getenv("RESTOCKD_FLARESOLVERR_URL"),
 			ExternalURL:     os.Getenv("RESTOCKD_SOLVER_URL"),
