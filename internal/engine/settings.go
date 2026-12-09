@@ -171,6 +171,16 @@ func (s Settings) Validate() error {
 			return invalidf("duplicate proxy id %q", id)
 		}
 		seen[id] = true
+		if raw := strings.TrimSpace(proxy.URL); raw != "" {
+			// 地址格式（homelab fork）：报错只带出口 ID，不回显可能含口令的地址。
+			if raw != proxy.URL {
+				return invalidf("proxy %q: url must not have leading or trailing spaces", id)
+			}
+			parsed, err := url.Parse(raw)
+			if err != nil || parsed.Host == "" || parsed.Port() == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, parsed.Scheme) {
+				return invalidf("proxy %q: url must be http(s)://, socks5:// or socks5h://host:port", id)
+			}
+		}
 	}
 	return nil
 }
@@ -198,7 +208,16 @@ func redactProxyURL(raw string) string {
 	if _, has := parsed.User.Password(); !has {
 		return raw
 	}
-	return strings.Replace(raw, parsed.User.String()+"@", parsed.User.Username()+":"+SecretMask+"@", 1)
+	// 按解析结果重组（homelab fork）：原写法按 User.String() 做字符串替换，口令含小写百分号编码时匹配不上会原样回显。
+	// 星号不能交给 url 编码（会变成 %2A，mergeProxyURL 认不出打码值），所以去掉 userinfo 后手工拼回。
+	user := url.User(parsed.User.Username()).String()
+	parsed.User = nil
+	prefix := parsed.Scheme + "://"
+	rest, ok := strings.CutPrefix(parsed.String(), prefix)
+	if !ok {
+		return SecretMask
+	}
+	return prefix + user + ":" + SecretMask + "@" + rest
 }
 
 // mergeProxyURL 传回的地址密码为打码值时换回 stored 中的密码，其余部分（主机、端口、用户名）以传回的为准。
@@ -228,6 +247,8 @@ func (e *Engine) Settings() Settings {
 
 // SaveSettings 还原打码密钥、校验、持久化并应用；删除的代理同时从各站点出口列表中移除。
 func (e *Engine) SaveSettings(ctx context.Context, incoming Settings) error {
+	e.settingsMu.Lock()
+	defer e.settingsMu.Unlock()
 	settings := incoming.withSecretsFrom(e.Settings())
 	settings.DirectDisabled = false
 	if err := settings.Validate(); err != nil {

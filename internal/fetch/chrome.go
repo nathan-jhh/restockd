@@ -156,6 +156,10 @@ func (c *ChromeClient) clientFor(session *Session, profileName string, profile p
 	}
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
 	if err != nil {
+		if c.proxyURL != "" {
+			// tls-client 的报错会带上代理地址（可能含口令），换成通用说明（homelab fork）。
+			return nil, fmt.Errorf("chrome client: %w", errInvalidProxyURL)
+		}
 		return nil, fmt.Errorf("chrome client: %w", err)
 	}
 	c.clients[key] = client

@@ -87,7 +87,7 @@ func notifyClient(s Settings) *http.Client {
 		if err != nil || parsed.Host == "" {
 			return nil
 		}
-		return &http.Client{Timeout: overseasNotifyTimeout, Transport: &http.Transport{Proxy: http.ProxyURL(parsed)}}
+		return &http.Client{Timeout: overseasNotifyTimeout, Transport: &http.Transport{Proxy: http.ProxyURL(parsed), IdleConnTimeout: 90 * time.Second}}
 	}
 	return nil
 }

@@ -307,13 +307,17 @@ func TestSameAccountWatchesSerializeOrders(t *testing.T) {
 	if got := serialCartState.maxConcurrent.Load(); got != 1 {
 		t.Fatalf("same-account orders overlapped: maxConcurrent=%d, want 1", got)
 	}
-	orders, _ := st.ListOrders(ctx, 10)
-	if len(orders) != 2 {
-		t.Fatalf("want 2 orders, got %d", len(orders))
-	}
-	for _, ord := range orders {
-		if ord.Status != domain.OrderPlaced {
-			t.Fatalf("order %+v want placed", ord)
+	// PlaceOrder 返回后订单状态才写库：等两条都落成 placed，避免计数到 2 就查库的时序抖动。
+	waitFor(t, "both orders recorded as placed", func() bool {
+		orders, _ := st.ListOrders(ctx, 10)
+		if len(orders) != 2 {
+			return false
 		}
-	}
+		for _, ord := range orders {
+			if ord.Status != domain.OrderPlaced {
+				return false
+			}
+		}
+		return true
+	})
 }

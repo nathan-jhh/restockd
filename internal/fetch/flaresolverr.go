@@ -83,7 +83,7 @@ func toFlareProxy(proxyURL string) (*flareProxy, error) {
 	}
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse proxy: %w", err)
+		return nil, errInvalidProxyURL // 不带原始地址（可能含口令）
 	}
 	proxy := &flareProxy{}
 	if parsed.User != nil {

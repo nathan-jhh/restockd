@@ -199,6 +199,9 @@ type HTTPClient struct {
 	timeout   time.Duration
 }
 
+// errInvalidProxyURL 代理地址无法解析；报错里不回显地址本身（可能含口令）。
+var errInvalidProxyURL = errors.New("invalid proxy url")
+
 // NewHTTPClient 创建客户端；proxyURL 为空即直连（不读取环境变量代理，出口只由 egress 决定）。
 func NewHTTPClient(timeout time.Duration, proxyURL string) (*HTTPClient, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -208,7 +211,7 @@ func NewHTTPClient(timeout time.Duration, proxyURL string) (*HTTPClient, error) 
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("parse proxy: %w", err)
+			return nil, errInvalidProxyURL // 不带原始地址（可能含口令）
 		}
 		transport.Proxy = http.ProxyURL(parsed)
 	}

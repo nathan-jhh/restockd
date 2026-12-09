@@ -9,6 +9,7 @@ package egress
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -46,11 +47,14 @@ func CountProxyMissing() { guardProxyMissing.Add(1) }
 // 全部冷却时返回包装了 *fetch.RateLimitError 的 ErrAllCooling（调用方按限流稍后重试，与 Do 一致：
 // 全部冷却时连请求都不发，求出来的 token 也交不出去）；仅代理时挑到直连出口返回 ErrProxyRequired。
 func (c *Client) ProxyRoute(rawURL string) (string, error) {
+	if len(c.Routes) == 0 {
+		return "", ErrNoEgress
+	}
 	var soonest time.Duration
 	for _, route := range c.Routes {
 		wait := c.Health.Cooling(c.SiteID, route.ID, rawURL)
 		if wait <= 0 {
-			if c.RequireProxy && route.Proxy == "" {
+			if c.RequireProxy && strings.TrimSpace(route.Proxy) == "" {
 				guardProxyMissing.Add(1)
 				c.logWarn("egress guard: direct route refused", "route", route.ID, "url", rawURL)
 				return "", fmt.Errorf("site %s route %s: %w", c.SiteID, route.ID, ErrProxyRequired)

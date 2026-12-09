@@ -403,6 +403,12 @@ const cfClearance = "cf_clearance"
 // 浏览器能原样表达的请求（GET / 表单 POST、无自定义头）直接用浏览器的响应；其余请求先让浏览器 GET 页面
 // 拿到 cf_clearance 与 UA（写回会话），再用原客户端重发，保留 JSON 与请求头。
 func (c *Client) attempt(ctx context.Context, session *fetch.Session, req *fetch.Request, route Route) (*fetch.Response, error) {
+	if c.RequireProxy && strings.TrimSpace(route.Proxy) == "" {
+		// 仅代理（homelab fork）：任何请求（不只是浏览器回落）都不经无代理的出口发出。
+		guardProxyMissing.Add(1)
+		c.logWarn("egress guard: request without proxy refused", "site", c.SiteID, "route", route.ID, "url", req.URL)
+		return nil, fmt.Errorf("request via %s: %w", route.ID, ErrProxyRequired)
+	}
 	httpClient := route.Client
 	if c.Browser != nil && route.Chrome != nil {
 		httpClient = route.Chrome
@@ -416,7 +422,7 @@ func (c *Client) attempt(ctx context.Context, session *fetch.Session, req *fetch
 	if c.Browser == nil || !fetch.IsChallenge(err) {
 		return resp, err
 	}
-	if c.RequireProxy && route.Proxy == "" {
+	if c.RequireProxy && strings.TrimSpace(route.Proxy) == "" {
 		guardProxyMissing.Add(1)
 		c.logWarn("egress guard: browser fallback without proxy refused", "site", c.SiteID, "route", route.ID, "url", req.URL)
 		return nil, fmt.Errorf("browser fallback via %s: %w", route.ID, ErrProxyRequired)

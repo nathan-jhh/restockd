@@ -72,8 +72,10 @@ type Engine struct {
 	// loginPauses 账号自动登录冷却截止时间（非密码错误的登录失败后）。
 	loginPauses map[string]time.Time
 	// docMu 串行化库中文档的读改写（账号、站点、关注）。
-	docMu   sync.Mutex
-	viewers viewerTracker
+	docMu sync.Mutex
+	// settingsMu 串行化设置的读改写与应用（homelab fork），锁顺序 settingsMu → mu。
+	settingsMu sync.Mutex
+	viewers    viewerTracker
 	// orderLocks 每个关注一把（同一关注不并发锁单）；accountOrderLocks 每个账号一把（串行化购物车下单 / 算价，避免同账号多关注同时补货时互相清空购物车）；loginLocks 每个账号一把（串行化登录）。
 	orderLocks        keyedMutex
 	accountOrderLocks keyedMutex
@@ -207,12 +209,18 @@ func (e *Engine) ApplySettings(settings Settings) {
 	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents,
 		OverseasClient: notifyClient(settings), RequireOverseasProxy: e.proxyOnly()})
 	e.broker.SetTimeout(settings.Solver.manualTimeout())
+	e.mu.RLock()
+	prevFlare, prevFlareURL := e.flare, e.settings.Solver.FlareSolverrURL
+	e.mu.RUnlock()
 	var flare *fetch.FlareSolverrClient
 	chain := solver.Chain{}
 	if settings.Solver.ExternalURL != "" {
 		chain = append(chain, &solver.ExternalSolver{Endpoint: settings.Solver.ExternalURL, Token: settings.Solver.ExternalToken, RequireProxy: e.proxyOnly()})
 	}
-	if settings.Solver.FlareSolverrURL != "" {
+	if settings.Solver.FlareSolverrURL != "" && prevFlare != nil && prevFlareURL == settings.Solver.FlareSolverrURL {
+		// 地址没变就沿用原客户端（homelab fork）：新建会重置并发闸门，在途质询期间保存设置会多拉起一个 Chromium。
+		flare = prevFlare
+	} else if settings.Solver.FlareSolverrURL != "" {
 		flare = fetch.NewFlareSolverrClient(settings.Solver.FlareSolverrURL, flareTimeout)
 		flare.RequireProxy = e.proxyOnly()
 		flare.OnProxyMissing = egress.CountProxyMissing
@@ -255,6 +263,9 @@ type errClient struct{ err error }
 func (c errClient) Do(context.Context, *fetch.Session, *fetch.Request) (*fetch.Response, error) {
 	return nil, c.err
 }
+
+// ProxyRoute 让验证码求解同样直接失败（homelab fork）：没有可用出口时不能带空代理去求解。
+func (c errClient) ProxyRoute(string) (string, error) { return "", c.err }
 
 func (e *Engine) currentSolver() solver.Solver {
 	e.mu.RLock()

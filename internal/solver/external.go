@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/genguzzz/restockd/internal/egress"
@@ -56,7 +57,7 @@ type externalResponse struct {
 
 // Solve 实现 Solver。
 func (s *ExternalSolver) Solve(ctx context.Context, challenge Challenge) (Solution, error) {
-	if s.RequireProxy && challenge.Proxy == "" && challenge.Kind != KindImage {
+	if s.RequireProxy && strings.TrimSpace(challenge.Proxy) == "" && challenge.Kind != KindImage {
 		egress.CountProxyMissing()
 		return Solution{}, fmt.Errorf("%s on %s: %w", challenge.Kind, challenge.PageURL, ErrProxyRequired)
 	}

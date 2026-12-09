@@ -103,7 +103,8 @@ func (c Chain) Solve(ctx context.Context, challenge Challenge) (Solution, error)
 			return solution, nil
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", item.Name(), err))
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, ErrProxyRequired) {
+			// 缺出口代理（homelab fork）：换人工也交不出去，不发误导的「需要人工验证」。
 			break
 		}
 	}

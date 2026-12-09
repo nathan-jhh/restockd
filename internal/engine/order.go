@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/genguzzz/restockd/internal/domain"
+	"github.com/genguzzz/restockd/internal/egress"
 	"github.com/genguzzz/restockd/internal/fetch"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/solver"
@@ -206,7 +207,9 @@ func retryable(err error) bool {
 		return false
 	}
 	for _, permanent := range []error{provider.ErrOutOfStock, provider.ErrOrderRejected, provider.ErrSessionExpired, provider.ErrNotSupported, provider.ErrCouponInvalid, provider.ErrLoginFailed,
-		ErrNoAuthenticator, ErrNoCredentials, errAutoLogin, solver.ErrChallengeCancelled, context.DeadlineExceeded, context.Canceled} {
+		ErrNoAuthenticator, ErrNoCredentials, errAutoLogin, solver.ErrChallengeCancelled, context.DeadlineExceeded, context.Canceled,
+		// 出口策略错误（homelab fork）：重试也不会有出口。
+		egress.ErrNoEgress, egress.ErrDirectDisabled, egress.ErrProxyRequired, fetch.ErrFlareProxyRequired, solver.ErrProxyRequired} {
 		if errors.Is(err, permanent) {
 			return false
 		}

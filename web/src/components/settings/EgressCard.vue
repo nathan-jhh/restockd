@@ -37,6 +37,7 @@ const update = (proxy: EgressProxy) => {
 const doRemove = (id: string) => {
   model.value.proxies = removeById(model.value.proxies, id)
   model.value.default = model.value.default.filter((item) => item !== id)
+  if (notifyEgress.value === id) notifyEgress.value = ''
 }
 // 仍被站点引用时先确认，列出受影响的站点
 const remove = (proxy: EgressProxy) => {
