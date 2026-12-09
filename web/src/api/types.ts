@@ -375,6 +375,7 @@ export interface Settings {
     starttls: boolean
   }
   bark: { enabled: boolean; device_urls: string; group: string; sound: string; icon: string }
+  feishu: { enabled: boolean; webhook_url: string; secret: string }
   solver: { flaresolverr_url: string; external_url: string; external_token: string; manual_timeout_sec: number }
   /** 无关注站点的降频：无人访问 idle、有人访问 viewer（秒） */
   polling: { idle_interval_sec: number; viewer_interval_sec: number }

@@ -97,7 +97,22 @@ func migrate(db *sql.DB) error {
 
 // Store 数据访问。
 type Store struct {
-	db *sql.DB
+	db               *sql.DB
+	lastSeenThrottle time.Duration
+}
+
+// SetLastSeenThrottle 限制在售期 last_seen_at 的写库频率（0 表示每次轮询都更新），降低闪存写放大。
+func (s *Store) SetLastSeenThrottle(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.lastSeenThrottle = d
+}
+
+// Checkpoint 执行 WAL 截断检查点，控制 WAL 体积便于一致备份。
+func (s *Store) Checkpoint(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err
 }
 
 // Open 打开（或创建）数据库文件，文件权限 0600（含会话 Cookie 与通知密钥）。
@@ -296,28 +311,57 @@ func (s *Store) DeleteWatch(ctx context.Context, id string) error {
 
 // ---- products ----
 
-// ReplaceProducts 用最新目录整体替换某站点的商品快照（下架商品随之删除）。
+// ReplaceProducts 用最新目录差量替换某站点的商品快照（仅删除下架商品、仅更新变化行，避免整表 DELETE+INSERT 写放大）。
 func (s *Store) ReplaceProducts(ctx context.Context, siteID string, products []domain.Product) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM products WHERE site_id=?`, siteID); err != nil {
-		return err
-	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO products(site_id, id, data) VALUES(?, ?, ?)`)
+	existing := map[string]string{}
+	rows, err := tx.QueryContext(ctx, `SELECT id, data FROM products WHERE site_id=?`, siteID)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[id] = data
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(products))
+	upsert, err := tx.PrepareContext(ctx, `INSERT INTO products(site_id, id, data) VALUES(?, ?, ?) ON CONFLICT(site_id, id) DO UPDATE SET data=excluded.data`)
+	if err != nil {
+		return err
+	}
+	defer upsert.Close()
 	for _, product := range products {
 		product.SiteID = siteID
+		seen[product.ID] = true
 		data, err := marshal(product)
 		if err != nil {
 			return err
 		}
-		if _, err := stmt.ExecContext(ctx, siteID, product.ID, data); err != nil {
+		if prev, ok := existing[product.ID]; ok && prev == data {
+			continue
+		}
+		if _, err := upsert.ExecContext(ctx, siteID, product.ID, data); err != nil {
+			return err
+		}
+	}
+	for id := range existing {
+		if seen[id] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM products WHERE site_id=? AND id=?`, siteID, id); err != nil {
 			return err
 		}
 	}

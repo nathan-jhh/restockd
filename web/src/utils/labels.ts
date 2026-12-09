@@ -60,7 +60,7 @@ export const challengeKindMeta: Record<ChallengeKind, TagMeta> = {
   image: { label: '图片验证码', type: 'warning' },
 }
 
-const notifyChannelLabels: Record<string, string> = { telegram: 'Telegram', email: '邮件', bark: 'Bark' }
+const notifyChannelLabels: Record<string, string> = { telegram: 'Telegram', email: '邮件', bark: 'Bark', feishu: '飞书' }
 
 // 测试通知单个渠道的结果："ok" / "disabled" / "not_configured" / 错误信息
 export function notifyResultMeta(channel: string, result: string): TagMeta {

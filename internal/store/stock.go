@@ -138,8 +138,10 @@ func (s *Store) trackStock(ctx context.Context, siteID, onlyProductID string, pr
 		}
 		orderable[product.ID] = true
 		if window, ok := open[product.ID]; ok {
-			if _, err := tx.ExecContext(ctx, `UPDATE stock_windows SET last_seen_at=? WHERE id=?`, at, window.ID); err != nil {
-				return changes, err
+			if s.lastSeenThrottle <= 0 || now.Sub(window.LastSeenAt) >= s.lastSeenThrottle {
+				if _, err := tx.ExecContext(ctx, `UPDATE stock_windows SET last_seen_at=? WHERE id=?`, at, window.ID); err != nil {
+					return changes, err
+				}
 			}
 			continue
 		}

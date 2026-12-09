@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -36,16 +37,22 @@ type Options struct {
 	Log   *slog.Logger
 	// PublicURL 本服务对外地址，用于通知里的跳转链接（如人工验证收件箱）。
 	PublicURL string
+	// DisableDirect 为 true 时全局禁用内置 direct 出口，强制所有请求走设置里的代理出口（防止撞入路由器默认出口）。
+	DisableDirect bool
+	// FeishuWebhookFile 可选飞书 Webhook 凭据文件路径（如 systemd LoadCredential），数据库未填写 webhook_url 时自动生效且不落盘。
+	FeishuWebhookFile string
 }
 
 // Engine 见包说明。
 type Engine struct {
-	store     *store.Store
-	log       *slog.Logger
-	bus       *Bus
-	hub       *notify.Hub
-	broker    *solver.ManualBroker
-	publicURL string
+	store             *store.Store
+	log               *slog.Logger
+	bus               *Bus
+	hub               *notify.Hub
+	broker            *solver.ManualBroker
+	publicURL         string
+	disableDirect     bool
+	feishuWebhookFile string
 
 	// egress 出口登记表（直连 + 设置里的代理）与共享冷却状态。
 	egress       *egress.Registry
@@ -83,18 +90,22 @@ func New(options Options) (*Engine, error) {
 		logger = slog.Default()
 	}
 	health := egress.NewHealth()
+	reg := egress.NewRegistry(direct, httpTimeout, health)
+	reg.SetAllowDirect(!options.DisableDirect)
 	engine := &Engine{
-		store:        options.Store,
-		log:          logger,
-		bus:          NewBus(),
-		hub:          notify.NewHub(),
-		broker:       solver.NewManualBroker(defaultManualTimeout),
-		publicURL:    strings.TrimRight(options.PublicURL, "/"),
-		egress:       egress.NewRegistry(direct, httpTimeout, health),
-		egressHealth: health,
-		sites:        map[string]*siteRunner{},
-		sessions:     map[string]*fetch.Session{},
-		loginPauses:  map[string]time.Time{},
+		store:             options.Store,
+		log:               logger,
+		bus:               NewBus(),
+		hub:               notify.NewHub(),
+		broker:            solver.NewManualBroker(defaultManualTimeout),
+		publicURL:         strings.TrimRight(options.PublicURL, "/"),
+		disableDirect:     options.DisableDirect,
+		feishuWebhookFile: strings.TrimSpace(options.FeishuWebhookFile),
+		egress:            reg,
+		egressHealth:      health,
+		sites:             map[string]*siteRunner{},
+		sessions:          map[string]*fetch.Session{},
+		loginPauses:       map[string]time.Time{},
 	}
 	engine.broker.OnNew = engine.onChallenge
 	engine.broker.OnDone = func(id string) { engine.bus.Publish("challenge_done", map[string]string{"id": id}) }
@@ -107,6 +118,9 @@ func (e *Engine) Bus() *Bus { return e.bus }
 // Broker 人工验证收件箱。
 func (e *Engine) Broker() *solver.ManualBroker { return e.broker }
 
+// DirectDisabled 返回是否全局禁用了内置直连出口。
+func (e *Engine) DirectDisabled() bool { return e.disableDirect }
+
 // Hub 通知分发器（测试中替换通知通道）。
 func (e *Engine) Hub() *notify.Hub { return e.hub }
 
@@ -116,6 +130,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	settings := DefaultSettings()
 	if err := e.store.GetSetting(ctx, SettingsKey, &settings); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("load settings: %w", err)
+	} else if errors.Is(err, store.ErrNotFound) && e.feishuWebhookFile != "" {
+		// 首启未保存过设置且配置了飞书凭据文件时默认开启飞书通道。
+		settings.Feishu.Enabled = true
 	}
 	e.ApplySettings(settings)
 	sites, err := e.store.ListSites(ctx)
@@ -159,6 +176,9 @@ func (e *Engine) housekeeping() {
 			if err := e.store.PruneStockWindows(e.rootCtx, time.Now().Add(-stockWindowRetention)); err != nil {
 				e.log.Warn("prune stock windows", "err", err)
 			}
+			if err := e.store.Checkpoint(e.rootCtx); err != nil {
+				e.log.Warn("sqlite checkpoint", "err", err)
+			}
 		}
 	}
 }
@@ -166,7 +186,15 @@ func (e *Engine) housekeeping() {
 // ApplySettings 热更新出口、通知通道与 Solver 链：外部服务 → FlareSolverr → 人工兜底。
 func (e *Engine) ApplySettings(settings Settings) {
 	e.egress.Apply(settings.Egress)
-	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Events: settings.NotifyEvents})
+	feishuCfg := settings.Feishu
+	if feishuCfg.WebhookURL == "" && e.feishuWebhookFile != "" {
+		if raw, err := os.ReadFile(e.feishuWebhookFile); err == nil {
+			feishuCfg.WebhookURL = strings.TrimSpace(string(raw))
+		} else {
+			e.log.Warn("read feishu webhook file", "err", err)
+		}
+	}
+	e.hub.Apply(notify.Settings{Telegram: settings.Telegram, Email: settings.Email, Bark: settings.Bark, Feishu: feishuCfg, Events: settings.NotifyEvents})
 	e.broker.SetTimeout(settings.Solver.manualTimeout())
 	var flare *fetch.FlareSolverrClient
 	chain := solver.Chain{}

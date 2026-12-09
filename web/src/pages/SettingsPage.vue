@@ -11,6 +11,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import BarkCard from '@/components/settings/BarkCard.vue'
 import EgressCard from '@/components/settings/EgressCard.vue'
 import EmailCard from '@/components/settings/EmailCard.vue'
+import FeishuCard from '@/components/settings/FeishuCard.vue'
 import OrdersCard from '@/components/settings/OrdersCard.vue'
 import PollingCard from '@/components/settings/PollingCard.vue'
 import SolverCard from '@/components/settings/SolverCard.vue'
@@ -85,6 +86,7 @@ onMounted(() => {
     </PageHeader>
     <n-spin :show="loading && !form">
       <div v-if="form" class="cards">
+        <FeishuCard v-model="form.feishu" />
         <TelegramCard v-model="form.telegram" />
         <EmailCard v-model="form.email" />
         <BarkCard v-model="form.bark" />

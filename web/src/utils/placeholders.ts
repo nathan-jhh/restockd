@@ -9,6 +9,8 @@ export const URL_TEXT = {
   barkDevice: 'https://bark.example.com/xxxxxxxx',
   barkHelp: 'Bark App 里复制的 https://<服务器>/<设备 Key>，多台设备用逗号或换行分隔',
   barkIcon: 'https://example.com/icon.png',
+  feishuWebhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx',
+  feishuHelp: '飞书自定义机器人 Webhook 地址；若服务端配置了凭据文件（LoadCredential），此处留空即自动使用',
   flaresolverr: 'http://127.0.0.1:8191',
   externalSolver: 'https://solver.example.com/solve',
 } as const

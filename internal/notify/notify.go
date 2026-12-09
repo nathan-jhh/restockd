@@ -4,6 +4,8 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -70,6 +72,19 @@ type EmailConfig struct {
 func (c EmailConfig) ready() bool { return c.Host != "" && c.From != "" && len(c.recipients()) > 0 }
 
 func (c EmailConfig) recipients() []string { return splitList(c.To) }
+
+// FeishuConfig 飞书自定义机器人 Webhook 配置。
+// WebhookURL 含密钥，读取时打码；Secret 为可选签名校验密钥。
+type FeishuConfig struct {
+	Enabled    bool   `json:"enabled"`
+	WebhookURL string `json:"webhook_url"`
+	Secret     string `json:"secret"`
+}
+
+func (c FeishuConfig) ready() bool {
+	u := strings.TrimSpace(c.WebhookURL)
+	return strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")
+}
 
 // BarkConfig Bark（https://github.com/Finb/bark-server）iOS 推送配置。
 // DeviceURLs 为设备地址 https://<server>/<device key>，多个用逗号或换行分隔；含设备 key，属于密钥。
@@ -242,6 +257,112 @@ func (t *Telegram) Send(ctx context.Context, message Message) error {
 	return nil
 }
 
+// Feishu 飞书自定义机器人卡片推送。
+type Feishu struct {
+	Config FeishuConfig
+	Client *http.Client
+}
+
+// Name 实现 Notifier。
+func (f *Feishu) Name() string { return "feishu" }
+
+// Send 实现 Notifier：发送飞书交互卡片（可选签名校验）；错误中抹去 Webhook URL 与签名密钥。
+func (f *Feishu) Send(ctx context.Context, message Message) error {
+	target := strings.TrimSpace(f.Config.WebhookURL)
+	if !f.Config.ready() {
+		return errors.New("feishu: invalid webhook url")
+	}
+	template := feishuCardColor(message)
+	content := strings.TrimSpace(message.Body)
+	if content == "" {
+		content = message.Title
+	}
+	elements := []any{
+		map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag":     "lark_md",
+				"content": content,
+			},
+		},
+	}
+	if message.URL != "" {
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []any{
+				map[string]any{
+					"tag":  "button",
+					"type": "primary",
+					"text": map[string]any{"tag": "plain_text", "content": "打开链接"},
+					"url":  message.URL,
+				},
+			},
+		})
+	}
+	payload := map[string]any{
+		"msg_type": "interactive",
+		"card": map[string]any{
+			"config": map[string]any{"wide_screen_mode": true},
+			"header": map[string]any{
+				"template": template,
+				"title":    map[string]any{"tag": "plain_text", "content": message.Title},
+			},
+			"elements": elements,
+		},
+	}
+	if secret := strings.TrimSpace(f.Config.Secret); secret != "" {
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		payload["timestamp"] = ts
+		payload["sign"] = feishuSign(ts, secret)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	status, body, err := postJSON(ctx, f.Client, target, raw, target)
+	if err != nil {
+		return fmt.Errorf("feishu: %s: %w", maskBarkURL(target), err)
+	}
+	var result struct {
+		Code       int    `json:"code"`
+		Msg        string `json:"msg"`
+		StatusCode int    `json:"StatusCode"`
+		StatusMsg  string `json:"StatusMessage"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil || status != http.StatusOK || result.Code != 0 || result.StatusCode != 0 {
+		msg := strings.TrimSpace(result.Msg)
+		if msg == "" {
+			msg = strings.TrimSpace(result.StatusMsg)
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		return fmt.Errorf("feishu: http %d code %d/%d %s", status, result.Code, result.StatusCode, msg)
+	}
+	return nil
+}
+
+func feishuSign(timestamp, secret string) string {
+	mac := hmac.New(sha256.New, []byte(timestamp+"\n"+secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func feishuCardColor(message Message) string {
+	switch domain.EventType(message.Event) {
+	case domain.EventRestock, domain.EventNewProduct:
+		return "green"
+	case domain.EventOrder:
+		if strings.Contains(message.Title, "失败") {
+			return "red"
+		}
+		return "green"
+	case domain.EventChallenge, domain.EventAccount, domain.EventPollError:
+		return "orange"
+	default:
+		return "blue"
+	}
+}
+
 // Email SMTP 通知。
 type Email struct {
 	Config EmailConfig
@@ -341,6 +462,7 @@ type Settings struct {
 	Telegram TelegramConfig
 	Email    EmailConfig
 	Bark     BarkConfig
+	Feishu   FeishuConfig
 	Events   []string
 }
 
@@ -382,6 +504,7 @@ func (h *Hub) Apply(settings Settings) {
 	add(settings.Telegram.Enabled, settings.Telegram.ready(), &Telegram{Config: settings.Telegram})
 	add(settings.Email.Enabled, settings.Email.ready(), &Email{Config: settings.Email})
 	add(settings.Bark.Enabled, settings.Bark.ready(), &Bark{Config: settings.Bark})
+	add(settings.Feishu.Enabled, settings.Feishu.ready(), &Feishu{Config: settings.Feishu})
 	h.set(notifiers, settings.Events, channels)
 }
 

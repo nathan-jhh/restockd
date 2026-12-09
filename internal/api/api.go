@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,9 +68,18 @@ func New(ctx context.Context, options Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server := &Server{engine: options.Engine, store: options.Store, log: options.Log, password: options.Password, secret: secret, static: options.Static, limiter: newLoginLimiter(), mux: http.NewServeMux(), streamsDone: make(chan struct{})}
+	// 将主密码哈希混入会话签名密钥：修改管理员密码后，全部旧 30 天 Cookie 立即失效。
+	signingKey := deriveSigningKey(secret, options.Password)
+	server := &Server{engine: options.Engine, store: options.Store, log: options.Log, password: options.Password, secret: signingKey, static: options.Static, limiter: newLoginLimiter(), mux: http.NewServeMux(), streamsDone: make(chan struct{})}
 	server.routes()
 	return server, nil
+}
+
+func deriveSigningKey(secret []byte, password string) []byte {
+	pwHash := sha256.Sum256([]byte(password))
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(pwHash[:])
+	return mac.Sum(nil)
 }
 
 // CloseStreams 让所有 SSE 连接收尾；供 http.Server.RegisterOnShutdown 调用。
@@ -145,7 +155,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/test-notify", s.auth(s.handleTestNotify))
 	s.mux.HandleFunc("POST /api/egress/{id}/test", s.auth(s.handleTestEgress))
 	s.mux.HandleFunc("GET /api/stats", s.auth(s.handleStats))
-	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "not found") })
 	s.mux.HandleFunc("/", s.handleStatic)
 }
@@ -180,9 +190,62 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+		if !sameOriginOK(r) {
+			writeError(w, http.StatusForbidden, "cross-origin request rejected")
+			return
+		}
 		s.engine.TouchViewer() // 有人在用管理界面：无关注站点提速并立即刷新
 		next(w, r)
 	}
+}
+
+// sameOriginOK 对写操作校验浏览器携带的 Origin 必须与当前 Host 同源，防范跨站 CSRF；
+// 非浏览器客户端不带 Origin 时放行。
+func sameOriginOK(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+// handleHealthz 保持默认纯文本 "ok" 兼容；?format=json 返回脱敏结构化运行摘要供监控系统读取。
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("format") != "json" {
+		_, _ = w.Write([]byte("ok"))
+		return
+	}
+	sites, err := s.store.ListSites(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "store unavailable"})
+		return
+	}
+	enabled, failing := 0, 0
+	for _, site := range sites {
+		if !site.Enabled {
+			continue
+		}
+		enabled++
+		if site.ConsecutiveFail > 0 {
+			failing++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"version":         Version,
+		"sites":           len(sites),
+		"enabled_sites":   enabled,
+		"failing_sites":   failing,
+		"direct_disabled": s.engine.DirectDisabled(),
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -239,11 +302,31 @@ const (
 func (l *loginLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
+	if len(l.failures) > 256 {
+		for other, list := range l.failures {
+			kept := list[:0]
+			for _, at := range list {
+				if now.Sub(at) < loginWindow {
+					kept = append(kept, at)
+				}
+			}
+			if len(kept) == 0 {
+				delete(l.failures, other)
+			} else {
+				l.failures[other] = kept
+			}
+		}
+	}
 	recent := l.failures[ip][:0]
 	for _, at := range l.failures[ip] {
-		if time.Since(at) < loginWindow {
+		if now.Sub(at) < loginWindow {
 			recent = append(recent, at)
 		}
+	}
+	if len(recent) == 0 {
+		delete(l.failures, ip)
+		return true
 	}
 	l.failures[ip] = recent
 	return len(recent) < loginMaxFailures

@@ -119,8 +119,10 @@ export const SECRET_MASK = '******'
 // Go 的 nil 切片序列化为 null：在这里统一补成空数组，页面拿到的 Settings 总是完整的
 export function normalizeSettings(raw: Settings): Settings {
   const egress = raw.egress ?? { proxies: [], default: [] }
+  const feishu = raw.feishu ?? { enabled: false, webhook_url: '', secret: '' }
   return {
     ...raw,
+    feishu,
     egress: { proxies: egress.proxies ?? [], default: egress.default ?? [] },
     notify_events: raw.notify_events ?? [],
   }

@@ -21,14 +21,25 @@ type FlareSolverrClient struct {
 	endpoint   string
 	httpClient *http.Client
 	maxTimeout time.Duration
+	// sem 并发闸门（默认 1）：防止多站点同时唤醒拉起多个 Chromium 实例导致低内存主机 OOM。
+	sem chan struct{}
 }
 
-// NewFlareSolverrClient endpoint 形如 http://127.0.0.1:8191。
+// NewFlareSolverrClient endpoint 形如 http://127.0.0.1:8191；默认串行（maxConcurrent=1）。
 func NewFlareSolverrClient(endpoint string, maxTimeout time.Duration) *FlareSolverrClient {
+	return NewFlareSolverrClientWithLimit(endpoint, maxTimeout, 1)
+}
+
+// NewFlareSolverrClientWithLimit 指定最大并发浏览器请求数（<=0 时按 1 处理）。
+func NewFlareSolverrClientWithLimit(endpoint string, maxTimeout time.Duration, maxConcurrent int) *FlareSolverrClient {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 1
+	}
 	return &FlareSolverrClient{
 		endpoint:   strings.TrimRight(endpoint, "/") + "/v1",
 		httpClient: &http.Client{Timeout: maxTimeout + 15*time.Second},
 		maxTimeout: maxTimeout,
+		sem:        make(chan struct{}, maxConcurrent),
 	}
 }
 
@@ -95,6 +106,14 @@ type flareResponse struct {
 func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Request, proxyURL string) (*Response, error) {
 	if req.JSON != nil {
 		return nil, fmt.Errorf("flaresolverr: json body not supported")
+	}
+	if c.sem != nil {
+		select {
+		case c.sem <- struct{}{}:
+			defer func() { <-c.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	payload := flareRequest{Cmd: "request.get", URL: req.URL, MaxTimeout: c.maxTimeout.Milliseconds()}
 	if req.Method == http.MethodPost {

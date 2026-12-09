@@ -215,6 +215,13 @@ func NewHTTPClient(timeout time.Duration, proxyURL string) (*HTTPClient, error) 
 	return &HTTPClient{transport: transport, timeout: timeout}, nil
 }
 
+// CloseIdleConnections 关闭底层连接池的空闲连接。
+func (c *HTTPClient) CloseIdleConnections() {
+	if closer, ok := c.transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 // Do 发送请求并按约定把质询、限流转换为类型化错误。
 func (c *HTTPClient) Do(ctx context.Context, session *Session, req *Request) (*Response, error) {
 	httpReq, err := buildRequest(traceFirst(ctx), session, req)

@@ -1,4 +1,4 @@
-# Cloudflare 保护站点（如 novixlink）需要：docker compose -f flaresolverr.compose.yml up -d
+# Cloudflare 保护站点（如 novixlink / dmit）需要：docker compose -f flaresolverr.compose.yml up -d
 services:
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
@@ -6,6 +6,9 @@ services:
     environment:
       - LOG_LEVEL=info
       - TZ=Asia/Shanghai
+      - LANG=en-US,en
     ports:
       - "127.0.0.1:8191:8191"
+    mem_limit: 768m
+    memswap_limit: 896m
     restart: unless-stopped

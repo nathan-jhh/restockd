@@ -30,6 +30,7 @@ type Settings struct {
 	Telegram     notify.TelegramConfig `json:"telegram"`
 	Email        notify.EmailConfig    `json:"email"`
 	Bark         notify.BarkConfig     `json:"bark"`
+	Feishu       notify.FeishuConfig   `json:"feishu"`
 	Solver       SolverSettings        `json:"solver"`
 	Polling      PollingSettings       `json:"polling"`
 	Egress       egress.Settings       `json:"egress"`
@@ -102,6 +103,8 @@ func (s Settings) Redacted() Settings {
 	s.Telegram.BotToken = mask(s.Telegram.BotToken)
 	s.Email.Password = mask(s.Email.Password)
 	s.Bark.DeviceURLs = mask(s.Bark.DeviceURLs)
+	s.Feishu.WebhookURL = mask(s.Feishu.WebhookURL)
+	s.Feishu.Secret = mask(s.Feishu.Secret)
 	s.Solver.ExternalToken = mask(s.Solver.ExternalToken)
 	proxies := make([]egress.Proxy, len(s.Egress.Proxies))
 	for i, proxy := range s.Egress.Proxies {
@@ -119,6 +122,8 @@ func (s Settings) withSecretsFrom(current Settings) Settings {
 	s.Telegram.BotToken = keep(s.Telegram.BotToken, current.Telegram.BotToken)
 	s.Email.Password = keep(s.Email.Password, current.Email.Password)
 	s.Bark.DeviceURLs = keep(s.Bark.DeviceURLs, current.Bark.DeviceURLs)
+	s.Feishu.WebhookURL = keep(s.Feishu.WebhookURL, current.Feishu.WebhookURL)
+	s.Feishu.Secret = keep(s.Feishu.Secret, current.Feishu.Secret)
 	s.Solver.ExternalToken = keep(s.Solver.ExternalToken, current.Solver.ExternalToken)
 	stored := map[string]string{}
 	for _, proxy := range current.Egress.Proxies {

@@ -36,6 +36,9 @@ const (
 // ErrNoEgress 站点指定的出口都不可用（未登记或已停用）。
 var ErrNoEgress = errors.New("no usable egress for this site")
 
+// ErrDirectDisabled 服务已全局禁用直连出口（防止流量落入宿主机默认路由）。
+var ErrDirectDisabled = errors.New("direct egress is disabled")
+
 // Proxy 设置里登记的一个代理出口。
 type Proxy struct {
 	ID      string `json:"id"`
@@ -69,6 +72,7 @@ type Pool interface {
 // Registry 静态登记表实现的 Pool：直连 + 设置里登记的代理；代理客户端按 URL 复用。
 type Registry struct {
 	mu            sync.RWMutex
+	allowDirect   bool
 	direct        fetch.Client
 	chromeDirect  fetch.Client
 	timeout       time.Duration
@@ -83,6 +87,7 @@ type Registry struct {
 // health 为 Client 共用的冷却表，代理地址变更时清掉该出口的冷却（可为 nil）。
 func NewRegistry(direct fetch.Client, timeout time.Duration, health *Health) *Registry {
 	return &Registry{
+		allowDirect:   true,
 		direct:        direct,
 		chromeDirect:  fetch.NewChromeClient(timeout, ""),
 		timeout:       timeout,
@@ -91,6 +96,20 @@ func NewRegistry(direct fetch.Client, timeout time.Duration, health *Health) *Re
 		clients:       map[string]fetch.Client{},
 		chromeClients: map[string]fetch.Client{},
 	}
+}
+
+// SetAllowDirect 控制是否允许使用内置直连出口（direct）；禁用后所有站点必须显式或默认经由代理出口。
+func (r *Registry) SetAllowDirect(allow bool) {
+	r.mu.Lock()
+	r.allowDirect = allow
+	r.mu.Unlock()
+}
+
+// DirectAllowed 当前是否允许直连出口。
+func (r *Registry) DirectAllowed() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.allowDirect
 }
 
 // Apply 热更新登记表：释放不再登记的代理客户端；地址变了的代理视为新出口，清除其冷却。
@@ -108,10 +127,14 @@ func (r *Registry) Apply(settings Settings) {
 			changed = append(changed, id)
 		}
 	}
-	for proxyURL := range r.clients {
-		if !urls[proxyURL] {
-			delete(r.clients, proxyURL)
-			delete(r.chromeClients, proxyURL)
+	for _, clients := range []map[string]fetch.Client{r.clients, r.chromeClients} {
+		for proxyURL, client := range clients {
+			if !urls[proxyURL] {
+				if closer, ok := client.(interface{ CloseIdleConnections() }); ok {
+					closer.CloseIdleConnections()
+				}
+				delete(clients, proxyURL)
+			}
 		}
 	}
 	r.proxies = proxies
@@ -128,6 +151,7 @@ func (r *Registry) Apply(settings Settings) {
 // 站点往往正是因为直连被封才指定代理）；未指定时按默认列表，默认列表为空即直连。
 func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 	r.mu.RLock()
+	allowDirect := r.allowDirect
 	chain := preferred
 	explicit := len(chain) > 0
 	if !explicit {
@@ -135,6 +159,9 @@ func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 	}
 	r.mu.RUnlock()
 	if len(chain) == 0 {
+		if !allowDirect {
+			return nil, fmt.Errorf("%w: %w (site %s)", ErrNoEgress, ErrDirectDisabled, siteID)
+		}
 		return []Route{r.directRoute()}, nil
 	}
 	var routes []Route
@@ -144,6 +171,9 @@ func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 			continue
 		}
 		seen[id] = true
+		if id == Direct && !allowDirect {
+			continue
+		}
 		route, ok, err := r.route(id)
 		if err != nil {
 			return nil, fmt.Errorf("egress %s: %w", id, err)
@@ -153,6 +183,9 @@ func (r *Registry) Routes(siteID string, preferred []string) ([]Route, error) {
 		}
 	}
 	if len(routes) == 0 {
+		if !allowDirect {
+			return nil, fmt.Errorf("%w: %w (site %s: %s)", ErrNoEgress, ErrDirectDisabled, siteID, strings.Join(chain, ","))
+		}
 		if explicit {
 			return nil, fmt.Errorf("%w (site %s: %s)", ErrNoEgress, siteID, strings.Join(chain, ","))
 		}
@@ -179,6 +212,9 @@ func (r *Registry) Route(id string) (Route, error) {
 
 func (r *Registry) route(id string) (Route, bool, error) {
 	if id == Direct {
+		if !r.DirectAllowed() {
+			return Route{}, false, ErrDirectDisabled
+		}
 		return r.directRoute(), true, nil
 	}
 	r.mu.Lock()

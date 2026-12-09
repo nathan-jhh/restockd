@@ -3,8 +3,10 @@ package fetch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
+	fhttptrace "github.com/bogdanfinn/fhttp/httptrace"
 	tlsclient "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 )
@@ -63,38 +66,14 @@ func (c *ChromeClient) Do(ctx context.Context, session *Session, req *Request) (
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := buildChromeRequest(ctx, req, ua, major)
+	httpReq, err := buildChromeRequest(traceChromeFirst(ctx), req, ua, major)
 	if err != nil {
 		return nil, err
 	}
-	probe, _ := ctx.Value(probeKey{}).(*Probe)
-	markProbe := func(wrote bool) {
-		if probe == nil {
-			return
-		}
-		probe.mu.Lock()
-		defer probe.mu.Unlock()
-		if wrote {
-			if probe.wrote.IsZero() {
-				probe.wrote = time.Now()
-			}
-		} else if probe.firstByte.IsZero() {
-			probe.firstByte = time.Now()
-		}
-	}
-	if probe != nil {
-		first := false
-		probe.once.Do(func() { first = true })
-		if !first {
-			probe = nil
-		}
-	}
-	markProbe(true)
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, c.markProxyDial(err)
 	}
-	markProbe(false)
 	defer httpResp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxBodyBytes))
 	if err != nil {
@@ -112,6 +91,41 @@ func (c *ChromeClient) Do(ctx context.Context, session *Session, req *Request) (
 	}
 	resp := &Response{StatusCode: httpResp.StatusCode, Header: header, Body: body, URL: finalURL}
 	return resp, Classify(resp)
+}
+
+// CloseIdleConnections 关闭当前缓存的所有 Chrome 客户端空闲连接（代理配置移除时调用）。
+func (c *ChromeClient) CloseIdleConnections() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, client := range c.clients {
+		client.CloseIdleConnections()
+	}
+}
+
+func traceChromeFirst(ctx context.Context) context.Context {
+	probe := claimFirst(ctx)
+	if probe == nil {
+		return ctx
+	}
+	return fhttptrace.WithClientTrace(ctx, &fhttptrace.ClientTrace{
+		WroteRequest:         func(fhttptrace.WroteRequestInfo) { probe.markWrote() },
+		GotFirstResponseByte: probe.markFirstByte,
+	})
+}
+
+// markProxyDial 经代理请求发生 dial 失败时将 Op 标记为 proxyconnect，与标准库 Transport 一致，
+// 避免出口层把死代理误判为单个目标站点不可达。
+func (c *ChromeClient) markProxyDial(err error) error {
+	var opErr *net.OpError
+	if c.proxyURL == "" || !errors.As(err, &opErr) || opErr.Op != "dial" {
+		return err
+	}
+	proxyErr := &net.OpError{Op: "proxyconnect", Net: opErr.Net, Source: opErr.Source, Addr: opErr.Addr, Err: opErr.Err}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{Op: urlErr.Op, URL: urlErr.URL, Err: proxyErr}
+	}
+	return proxyErr
 }
 
 func (c *ChromeClient) clientFor(session *Session, profileName string, profile profiles.ClientProfile, noRedirect bool) (tlsclient.HttpClient, error) {
