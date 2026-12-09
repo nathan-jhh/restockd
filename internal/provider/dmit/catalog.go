@@ -54,7 +54,7 @@ func meta() provider.Meta {
 		ConfigFields: []provider.Field{
 			{Key: configRegions, Label: "只看这些机房", Type: provider.FieldList, Placeholder: "LAX, HKG, TYO", Help: "按城市名或简称过滤（如 Los Angeles / LAX、Hong Kong / HKG、Tokyo / TYO），留空表示全部"},
 			{Key: configNetworks, Label: "只看这些线路", Type: provider.FieldList, Placeholder: "Pro, EB, T1", Help: "按线路过滤（Pro / Premium、EB / Eyeball、T1 / Tier 1），留空表示全部"},
-			{Key: configExtraPID, Label: "额外特价 PID", Type: provider.FieldList, Placeholder: "183:LAX.Pro.WEE, 218:LAX.EB.WEE", Help: "未列在 cart.php 的隐藏特价商品（格式 pid 或 pid:名称），留空不查；每个额外 PID 会多一次请求"},
+			{Key: configExtraPID, Label: "额外特价 PID", Type: provider.FieldList, Placeholder: "183:LAX.Pro.WEE, 186:LAX.Pro.MALIBU, 188:LAX.EB.WEE, 218:LAX.EB.CORONA", Help: "已内置 183:LAX.Pro.WEE / 186:LAX.Pro.MALIBU / 188:LAX.EB.WEE / 218:LAX.EB.CORONA；此处可追加其它未列在 cart.php 的隐藏特价 PID（格式 pid 或 pid:名称），每个额外 PID 会多一次请求"},
 		},
 	}
 }
@@ -62,6 +62,14 @@ func meta() provider.Meta {
 type extraPID struct {
 	id   string
 	name string
+}
+
+// 内置常见未列在 cart.php 的 DMIT 隐藏特价 PID；与站点配置 extra_pids 合并去重（站点配置可追加或覆盖名称）。
+var builtinExtraPIDs = []extraPID{
+	{id: "183", name: "LAX.Pro.WEE"},
+	{id: "186", name: "LAX.Pro.MALIBU"},
+	{id: "188", name: "LAX.EB.WEE"},
+	{id: "218", name: "LAX.EB.CORONA"},
 }
 
 // Provider DMIT 实现。
@@ -88,19 +96,30 @@ func New(site domain.Site) (provider.Provider, error) {
 	for _, n := range provider.SplitList(site.Config[configNetworks]) {
 		networks[normalizeNetwork(n)] = true
 	}
-	var extras []extraPID
-	seenExtra := map[string]bool{}
+	extras := make([]extraPID, 0, len(builtinExtraPIDs))
+	extraIndex := make(map[string]int, len(builtinExtraPIDs))
+	for _, b := range builtinExtraPIDs {
+		extraIndex[b.id] = len(extras)
+		extras = append(extras, b)
+	}
 	for _, item := range provider.SplitList(site.Config[configExtraPID]) {
 		pid, name, _ := strings.Cut(item, ":")
 		pid = strings.TrimSpace(pid)
-		if pid == "" || seenExtra[pid] {
+		name = strings.TrimSpace(name)
+		if pid == "" {
 			continue
 		}
 		if _, err := strconv.Atoi(pid); err != nil {
 			return nil, fmt.Errorf("dmit: invalid extra pid %q", item)
 		}
-		seenExtra[pid] = true
-		extras = append(extras, extraPID{id: pid, name: strings.TrimSpace(name)})
+		if idx, exists := extraIndex[pid]; exists {
+			if name != "" {
+				extras[idx].name = name
+			}
+			continue
+		}
+		extraIndex[pid] = len(extras)
+		extras = append(extras, extraPID{id: pid, name: name})
 	}
 	return &Provider{baseURL: baseURL, regions: regions, networks: networks, extraPIDs: extras}, nil
 }
@@ -505,6 +524,7 @@ func (p *Provider) probeExtraPID(ctx context.Context, env provider.Env, extra ex
 		Line:      lineLabel(netCode, ""),
 		Name:      name,
 		URL:       p.baseURL + "/cart.php?a=add&pid=" + extra.id,
+		Prices:    []domain.Price{},
 		FetchedAt: now,
 	}
 	form := doc.Find("#frmConfigureProduct").First()
@@ -516,7 +536,8 @@ func (p *Provider) probeExtraPID(ctx context.Context, env provider.Env, extra ex
 		product.Stock = domain.Stock{Status: domain.StockIn}
 		return product, nil
 	}
-	if outOfStockText.Match(resp.Body) {
+	// 空号 PID 会重定向回 /cart.php 多商品货架页（含 .cart-products-box[pid]），不可把其它缺货卡片误判为本品缺货。
+	if doc.Find(".cart-products-box[pid]").Length() == 0 && outOfStockText.Match(resp.Body) {
 		zero := 0
 		product.Stock = domain.Stock{Status: domain.StockOut, Qty: &zero, Reason: "Out of Stock"}
 		return product, nil
@@ -526,7 +547,7 @@ func (p *Provider) probeExtraPID(ctx context.Context, env provider.Env, extra ex
 }
 
 func parseConfigurePrices(form *goquery.Selection) []domain.Price {
-	var prices []domain.Price
+	prices := []domain.Price{}
 	form.Find(`select[name="billingcycle"] option`).Each(func(_ int, opt *goquery.Selection) {
 		val := strings.ToLower(strings.TrimSpace(opt.AttrOr("value", "")))
 		cycle := htmlutil.ParseCycle(val)
