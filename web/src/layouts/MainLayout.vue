@@ -5,6 +5,7 @@ import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { NBadge, NButton, NDrawer, NDrawerContent, NIcon, NLayout, NLayoutContent, NLayoutHeader, NLayoutSider, NMenu, NTooltip, type MenuOption } from 'naive-ui'
 import {
   AlertCircleOutline,
+  ArrowUpCircleOutline,
   CartOutline,
   ContrastOutline,
   GridOutline,
@@ -16,11 +17,14 @@ import {
   ReceiptOutline,
   ServerOutline,
   SettingsOutline,
+  StatsChartOutline,
 } from '@vicons/ionicons5'
 import { authApi } from '@/api'
 import { liveConnected, pendingChallengeIds, startLive, stopLive } from '@/composables/useLive'
 import { useTheme } from '@/composables/useTheme'
 import { useIsMobile } from '@/composables/useIsMobile'
+import { useUpdate } from '@/composables/useUpdate'
+import UpdateDialog from '@/components/UpdateDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -28,12 +32,16 @@ const { mode, cycle } = useTheme()
 const collapsed = ref(false)
 const drawer = ref(false)
 const isMobile = useIsMobile()
+const update = useUpdate()
+const updateLatest = update.latest
+const updateBusy = update.busy
 
 const icon = (component: Component) => () => h(NIcon, null, { default: () => h(component) })
 const link = (name: string, label: string) => () => h(RouterLink, { to: { name } }, { default: () => label })
 const menuOptions = computed<MenuOption[]>(() => [
   { key: 'dashboard', label: link('dashboard', '概览'), icon: icon(GridOutline) },
   { key: 'products', label: link('products', '商品'), icon: icon(CartOutline) },
+  { key: 'restocks', label: link('restocks', '补货统计'), icon: icon(StatsChartOutline) },
   { key: 'watches', label: link('watches', '关注与锁单'), icon: icon(ListOutline) },
   { key: 'orders', label: link('orders', '订单'), icon: icon(ReceiptOutline) },
   { key: 'accounts', label: link('accounts', '账号'), icon: icon(PeopleOutline) },
@@ -103,6 +111,11 @@ const logout = async () => {
           <span class="title">{{ pageTitle }}</span>
         </div>
         <div class="right">
+          <n-button v-if="updateBusy" size="tiny" round secondary type="info" @click="update.open">升级中…</n-button>
+          <n-button v-else-if="updateLatest" size="tiny" round secondary type="success" :title="`新版本 ${updateLatest.tag}，点击查看更新内容`" @click="update.open">
+            <template #icon><n-icon :component="ArrowUpCircleOutline" /></template>
+            {{ isMobile ? updateLatest.tag : `新版本 ${updateLatest.tag}` }}
+          </n-button>
           <n-tooltip>
             <template #trigger>
               <span class="dot" :class="{ on: liveConnected }" />
@@ -133,6 +146,7 @@ const logout = async () => {
       <n-layout-content :native-scrollbar="false" content-style="min-height: calc(100vh - 57px)" class="content">
         <router-view />
       </n-layout-content>
+      <update-dialog />
     </n-layout>
   </n-layout>
 </template>

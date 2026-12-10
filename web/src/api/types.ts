@@ -176,6 +176,36 @@ export interface StockWindow {
   price?: string
 }
 
+/** 补货统计里商品的展示信息（已下架的商品不出现，只能看到 ID） */
+export interface StockProductInfo {
+  site_id: string
+  id: string
+  name: string
+  group?: string
+  category?: string[]
+  region?: string
+  line?: string
+  url?: string
+  status: StockStatus
+  price?: string
+}
+
+export interface StockWindowsResult {
+  windows: StockWindow[]
+  products: StockProductInfo[]
+  /** 命中过多被截断（只返回最新的一部分） */
+  truncated: boolean
+}
+
+export interface StockWindowQuery {
+  site_id?: string
+  product_id?: string
+  /** unix 毫秒 */
+  since?: number
+  until?: number
+  limit?: number
+}
+
 export interface StockHistory {
   current?: StockWindow
   last?: StockWindow
@@ -434,4 +464,54 @@ export interface StreamEvents {
   order: Order
   /** 账号状态变化，数据同 GET /api/accounts 的列表项 */
   account: Account
+  /** 检查更新的结果变化（发现新版本等） */
+  update: UpdateInfo
+}
+
+/** GitHub 上的一个正式版本 */
+export interface Release {
+  tag: string
+  name: string
+  /** 更新日志（Markdown） */
+  notes: string
+  url: string
+  published: string
+}
+
+export interface UpdateInfo {
+  current: string
+  latest?: string
+  /** 有比当前新的版本 */
+  available: boolean
+  /** 比当前新的版本（新的在前）；已是最新时为最新一版 */
+  releases: Release[]
+  checked_at?: string
+  error?: string
+}
+
+/** systemd / supervisor（Docker 镜像）：可一键升级；no_helper：需先安装升级器；container：拉新镜像；dev：本地运行 */
+export type UpgradeMode = 'systemd' | 'supervisor' | 'no_helper' | 'container' | 'dev'
+
+export interface UpgradeRequest {
+  tag: string
+  from: string
+  requested_at: string
+}
+
+export interface UpgradeResult {
+  tag: string
+  from: string
+  state: 'success' | 'rolled_back' | 'failed'
+  message?: string
+  finished_at: string
+}
+
+export interface UpdateState extends UpdateInfo {
+  mode: UpgradeMode
+  /** 不能一键升级时要执行的命令 */
+  hint?: string
+  pending?: UpgradeRequest
+  running?: UpgradeRequest
+  last?: UpgradeResult
+  can_apply: boolean
 }

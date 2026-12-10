@@ -75,9 +75,15 @@ docker compose up -d
   之后以界面「设置 → 验证码求解」里保存的值为准。
 - 数据在命名卷 `restockd_restockd-data`（SQLite），备份：`docker compose cp restockd:/data ./backup`。
 - 代理出口跑在宿主机上时，在设置里写 `socks5://host.docker.internal:<端口>`，并让代理监听 docker 网桥地址（不只 127.0.0.1）。
-- 升级：`docker compose pull && docker compose up -d`。固定版本把 `:latest` 换成 `:<版本>` 或 `:sha-<提交>`。
+- 升级：界面「设置 → 版本与更新」或概览页的更新提示里一键升级。容器入口是 `restockd supervise`，它托管服务进程，把新版本下载到数据卷
+  （`/data/upgrade/bin`，按 `checksums.txt` 校验），重启服务进程并等它就绪，失败自动换回；全程是容器里的普通用户，
+  不需要挂 `docker.sock`。也可以照旧 `docker compose pull && docker compose up -d`：镜像自带的版本更新时优先用镜像的。
+  固定版本把 `:latest` 换成 `:<版本>` 或 `:sha-<提交>`。
 
 ## 部署（systemd，单二进制）
+
+从 [Releases](https://github.com/genguzzz/restockd/releases) 下载 `restockd-linux-amd64`（或 arm64，附 `checksums.txt`），
+或自己构建：
 
 ```bash
 make build                      # 生成 bin/restockd-linux-amd64
@@ -95,6 +101,28 @@ systemctl daemon-reload && systemctl enable --now restockd
 ```
 
 默认只监听 `127.0.0.1:8080`，通过 SSH 隧道访问：`ssh -L 8080:127.0.0.1:8080 -p <port> <user>@<host>`。
+
+### 在线升级
+
+服务每 6 小时检查一次 GitHub 上的新版本，有新版本时概览页和顶栏会提示，「设置 → 版本与更新」里看更新日志、一键升级。
+systemd 部署先装一次升级器（sudo 只用来写 systemd 单元，升级本身不以 root 运行）：
+
+```bash
+/opt/restockd/restockd install-upgrader          # 默认 -data /var/lib/restockd -service restockd
+```
+
+它装上 `restockd-upgrade.path`、`restockd-upgrade.service`，给 `restockd.service` 加一个 `Restart=always` 的 drop-in，
+并把 `/opt/restockd` 交给 restockd 用户。点「升级」只是在数据目录写一个请求文件；升级器同样以 restockd 用户运行
+（`NoNewPrivileges`、`ProtectSystem=strict`，只能写 `/opt/restockd` 和数据目录），自己从 GitHub 下载该版本，按
+`checksums.txt` 校验并运行一次 `version`，把旧二进制留作 `restockd.prev` 后替换，给服务发 SIGTERM 由 systemd 拉起，
+等新进程报告就绪；新版本没起来就换回旧的。主服务仍然写不了 `/opt/restockd`。
+日志：`journalctl -u restockd-upgrade`。设 `RESTOCKD_UPDATE_CHECK=0` 可关闭自动检查。
+
+### 发布新版本
+
+1. 在 `CHANGELOG.md` 写好新版本一节（`## vX.Y.Z - 日期`），没有这一节发布会失败。
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`：release 工作流测试、构建 amd64 / arm64 二进制和 `checksums.txt`，
+   以这一节为说明创建 GitHub Release；各实例随后检查到更新。
 
 ## 验证码求解
 

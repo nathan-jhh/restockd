@@ -24,10 +24,8 @@ import (
 	"github.com/genguzzz/restockd/internal/engine"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/store"
+	"github.com/genguzzz/restockd/internal/updater"
 )
-
-// Version 服务版本。
-const Version = "0.1.0"
 
 const (
 	sessionCookie = "restockd_session"
@@ -44,6 +42,7 @@ type Server struct {
 	secret   []byte
 	static   fs.FS
 	limiter  *loginLimiter
+	updates  *updater.Manager
 	mux      *http.ServeMux
 	// streamsDone 关闭后所有 SSE 连接收尾，见 CloseStreams。
 	streamsDone chan struct{}
@@ -58,6 +57,8 @@ type Options struct {
 	Password string
 	// Static 前端构建产物（dist 目录）；为 nil 时只提供 API。
 	Static fs.FS
+	// Updates 版本检查与在线升级；为 nil 时只报告当前版本。
+	Updates *updater.Manager
 }
 
 // New 构造服务并注册路由。会话签名密钥持久化在 settings 表，重启后登录态不失效。
@@ -71,7 +72,7 @@ func New(ctx context.Context, options Options) (*Server, error) {
 	}
 	// 将主密码哈希混入会话签名密钥：修改管理员密码后，全部旧 30 天 Cookie 立即失效。
 	signingKey := deriveSigningKey(secret, options.Password)
-	server := &Server{engine: options.Engine, store: options.Store, log: options.Log, password: options.Password, secret: signingKey, static: options.Static, limiter: newLoginLimiter(), mux: http.NewServeMux(), streamsDone: make(chan struct{})}
+	server := &Server{engine: options.Engine, store: options.Store, log: options.Log, password: options.Password, secret: signingKey, static: options.Static, limiter: newLoginLimiter(), updates: options.Updates, mux: http.NewServeMux(), streamsDone: make(chan struct{})}
 	server.routes()
 	return server, nil
 }
@@ -116,7 +117,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": updater.Version})
 	}))
 	s.mux.HandleFunc("GET /api/providers", s.auth(s.handleProviders))
 	s.mux.HandleFunc("GET /api/sites", s.auth(s.handleListSites))
@@ -131,6 +132,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sites/{id}/products/{product_id}/hide", s.auth(s.handleHideProduct(true)))
 	s.mux.HandleFunc("POST /api/sites/{id}/products/{product_id}/unhide", s.auth(s.handleHideProduct(false)))
 	s.mux.HandleFunc("GET /api/products", s.auth(s.handleListProducts))
+	s.mux.HandleFunc("GET /api/stock-windows", s.auth(s.handleQueryStockWindows))
 	s.mux.HandleFunc("GET /api/accounts", s.auth(s.handleListAccounts))
 	s.mux.HandleFunc("POST /api/accounts", s.auth(s.handleSaveAccount))
 	s.mux.HandleFunc("PUT /api/accounts/{id}", s.auth(s.handleSaveAccount))
@@ -156,6 +158,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/test-notify", s.auth(s.handleTestNotify))
 	s.mux.HandleFunc("POST /api/egress/{id}/test", s.auth(s.handleTestEgress))
 	s.mux.HandleFunc("GET /api/stats", s.auth(s.handleStats))
+	s.mux.HandleFunc("GET /api/update", s.auth(s.handleUpdate))
+	s.mux.HandleFunc("POST /api/update/check", s.auth(s.handleUpdateCheck))
+	s.mux.HandleFunc("POST /api/update/apply", s.auth(s.handleUpdateApply))
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "not found") })
 	s.mux.HandleFunc("/", s.handleStatic)
@@ -241,7 +246,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
-		"version":         Version,
+		"version":         updater.Version,
 		"sites":           len(sites),
 		"enabled_sites":   enabled,
 		"failing_sites":   failing,

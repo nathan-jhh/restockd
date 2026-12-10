@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	_ "github.com/genguzzz/restockd/internal/provider/vmiss"
 	_ "github.com/genguzzz/restockd/internal/provider/whmcs"
 	"github.com/genguzzz/restockd/internal/store"
+	"github.com/genguzzz/restockd/internal/updater"
 	"github.com/genguzzz/restockd/web"
 )
 
@@ -41,6 +43,20 @@ type runConfig struct {
 }
 
 func main() {
+	// 子命令：version、upgrade-helper（root，由 restockd-upgrade.service 调用）、install-upgrader（root，一次性安装）
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-version", "--version":
+			fmt.Println("restockd", updater.Version)
+			return
+		case "upgrade-helper":
+			os.Exit(runUpgradeHelper(os.Args[2:]))
+		case "install-upgrader":
+			os.Exit(runInstallUpgrader(os.Args[2:]))
+		case "supervise":
+			os.Exit(runSupervise(os.Args[2:]))
+		}
+	}
 	listen := flag.String("listen", envOr("RESTOCKD_LISTEN", "127.0.0.1:8080"), "HTTP 监听地址（多个用逗号分隔，如 192.168.31.136:8088,127.0.0.1:8088）")
 	dataDir := flag.String("data", envOr("RESTOCKD_DATA", "./data"), "数据目录（SQLite）")
 	publicURL := flag.String("public-url", os.Getenv("RESTOCKD_PUBLIC_URL"), "对外访问地址，用于通知中的链接")
@@ -161,7 +177,19 @@ func run(logger *slog.Logger, cfg runConfig) error {
 	if err != nil {
 		return err
 	}
-	handler, err := api.New(ctx, api.Options{Engine: eng, Store: st, Log: logger, Password: password, Static: static})
+	// RESTOCKD_UPDATE_API：替换 https://api.github.com（镜像 / 测试用）
+	source := updater.Source{API: os.Getenv("RESTOCKD_UPDATE_API")}
+	if cfg.disableDirect {
+		// homelab：更新检查用默认 HTTP 客户端直连 GitHub，不经出口代理；禁用直连时整条路径失败即关闭，
+		// 定时检查不启动，界面上的「检查更新」也不发任何请求。fork 版本由仓库部署脚本升级，不跟上游发布。
+		source.Client = &http.Client{Transport: errTransport{errUpdateCheckDisabled}}
+	}
+	checker := &updater.Checker{Source: source, Current: updater.Version, Log: logger, OnChange: func(info updater.Info) { eng.Bus().Publish("update", info) }}
+	updates := &updater.Manager{Checker: checker, DataDir: cfg.dataDir, UnitDir: updater.UnitDir}
+	if !cfg.disableDirect && os.Getenv("RESTOCKD_UPDATE_CHECK") != "0" {
+		go checker.Run(ctx)
+	}
+	handler, err := api.New(ctx, api.Options{Engine: eng, Store: st, Log: logger, Password: password, Static: static, Updates: updates})
 	if err != nil {
 		return err
 	}
@@ -182,10 +210,14 @@ func run(logger *slog.Logger, cfg runConfig) error {
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	server.RegisterOnShutdown(handler.CloseStreams)
+	// 端口已就绪：告诉升级 helper 新版本起来了
+	if err := updater.MarkHealthy(cfg.dataDir, updater.Version); err != nil {
+		logger.Warn("mark healthy", "err", err)
+	}
 	errCh := make(chan error, len(listeners))
 	for _, ln := range listeners {
 		go func(l net.Listener) {
-			logger.Info("listening", "addr", l.Addr().String(), "direct_disabled", cfg.disableDirect)
+			logger.Info("listening", "addr", l.Addr().String(), "direct_disabled", cfg.disableDirect, "version", updater.Version, "upgrade_mode", updater.DetectMode(updater.UnitDir))
 			errCh <- server.Serve(l)
 		}(ln)
 	}
@@ -198,6 +230,14 @@ func run(logger *slog.Logger, cfg runConfig) error {
 	defer cancel()
 	return server.Shutdown(shutdownCtx)
 }
+
+// errUpdateCheckDisabled 禁用直连时更新检查返回的错误（显示在设置页「版本与更新」）。
+var errUpdateCheckDisabled = errors.New("已禁用直连（-disable-direct）：不检查上游 GitHub 发布，fork 版本由部署脚本升级")
+
+// errTransport 不发起任何连接、直接返回固定错误的 RoundTripper。
+type errTransport struct{ err error }
+
+func (t errTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, t.err }
 
 func splitListenAddrs(raw string) []string {
 	var out []string
@@ -225,4 +265,64 @@ func seedSites(ctx context.Context, st *store.Store) error {
 		}
 	}
 	return nil
+}
+
+func runUpgradeHelper(args []string) int {
+	flags := flag.NewFlagSet("upgrade-helper", flag.ExitOnError)
+	dataDir := flags.String("data", "/var/lib/restockd", "数据目录")
+	service := flags.String("service", "restockd", "systemd 服务名")
+	_ = flags.Parse(args)
+	if err := updater.Helper(context.Background(), *dataDir, *service, updater.HelperEnv{}); err != nil {
+		fmt.Fprintln(os.Stderr, "upgrade:", err)
+		return 1
+	}
+	return 0
+}
+
+// runSupervise 容器入口：托管服务进程并负责在线升级，args 原样传给服务。
+func runSupervise(args []string) int {
+	dataDir := envOr("RESTOCKD_DATA", "./data")
+	for i, arg := range args {
+		if (arg == "-data" || arg == "--data") && i+1 < len(args) {
+			dataDir = args[i+1]
+		} else if value, ok := strings.CutPrefix(strings.TrimLeft(arg, "-"), "data="); ok && strings.HasPrefix(arg, "-") {
+			dataDir = value
+		}
+	}
+	self, err := os.Executable()
+	if err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "supervise:", err)
+		return 1
+	}
+	s := &updater.Supervisor{Self: self, DataDir: dataDir, Args: args, Current: updater.Version}
+	return s.Run(context.Background())
+}
+
+func runInstallUpgrader(args []string) int {
+	flags := flag.NewFlagSet("install-upgrader", flag.ExitOnError)
+	dataDir := flags.String("data", "/var/lib/restockd", "数据目录")
+	service := flags.String("service", "restockd", "systemd 服务名")
+	_ = flags.Parse(args)
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err == nil {
+		err = updater.InstallUpgrader(exe, *dataDir, *service, updater.UnitDir, func(args ...string) error {
+			out, err := exec.Command("systemctl", args...).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("systemctl %v: %v: %s", args, err, out)
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "install-upgrader:", err)
+		return 1
+	}
+	fmt.Println("已安装 restockd-upgrade.path / restockd-upgrade.service（以服务用户运行，不用 root），有新版本时可在界面里一键升级。")
+	return 0
 }
