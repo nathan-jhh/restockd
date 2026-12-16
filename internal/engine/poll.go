@@ -405,11 +405,15 @@ func (e *Engine) reportPollError(ctx context.Context, site domain.Site, err erro
 	if errors.Is(err, provider.ErrSessionExpired) && site.MonitorAccount != "" {
 		e.markAccountStatus(ctx, site.MonitorAccount, domain.AccountExpired, err.Error())
 	}
-	// 与上次相同的错误不再记事件（站点状态里有连续失败次数），避免事件流和通知每轮刷屏。
+	// site 是本轮开始前读取的，连续失败次数不含本次。
+	event, message := pollErrorNotice(site, err, site.ConsecutiveFail+1)
+	// 与上次相同的错误不再记事件（站点状态里有连续失败次数），避免事件流每轮刷屏；达到次数时照常推送。
 	if site.LastError == err.Error() {
+		if message != nil {
+			e.push(*message)
+		}
 		return
 	}
-	event, message := pollErrorNotice(site, err)
 	e.recordEvent(ctx, event, message)
 }
 

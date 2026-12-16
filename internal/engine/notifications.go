@@ -15,9 +15,12 @@ import (
 )
 
 // 事件与通知的构造集中在这里：每个构造函数返回 (事件, 通知)，通知为 nil 表示只记事件不推送；
-// recordEvent 是唯一出口。
+// recordEvent 是出口（持续同一轮询错误不重复记事件，只经 push 推送）。
 
 const notifyTimeout = 30 * time.Second
+
+// pollErrorNotifyAfter 连续失败满这么多次才推送一次轮询失败：偶发超时通常下一轮就恢复，不打扰。
+const pollErrorNotifyAfter = 3
 
 // recordEvent 写库、广播，并按类型异步发送通知（随引擎停止而取消，Stop 等待其退出）。
 func (e *Engine) recordEvent(ctx context.Context, event domain.Event, message *notify.Message) {
@@ -28,9 +31,14 @@ func (e *Engine) recordEvent(ctx context.Context, event domain.Event, message *n
 	if message == nil {
 		return
 	}
-	message.Event = string(event.Type)
+	message.Event = cmp.Or(message.Event, string(event.Type))
+	e.push(*message)
+}
+
+// push 异步发送一条通知。
+func (e *Engine) push(message notify.Message) {
 	e.wg.Add(1)
-	go func(message notify.Message) {
+	go func() {
 		defer e.wg.Done()
 		notifyCtx, cancel := context.WithTimeout(e.rootCtx, notifyTimeout)
 		defer cancel()
@@ -39,7 +47,7 @@ func (e *Engine) recordEvent(ctx context.Context, event domain.Event, message *n
 				e.log.Warn("notify failed", "channel", channel, "err", err)
 			}
 		}
-	}(*message)
+	}()
 }
 
 // onChallenge 人工验证挂起：推送界面并通知用户去处理。
@@ -77,8 +85,8 @@ func stockNotice(site domain.Site, event domain.Event, watched map[string]bool, 
 	return event, &notify.Message{Title: "[" + site.Name + "] " + event.Title, Body: event.Detail, URL: products[event.ProductID].URL}
 }
 
-// pollErrorNotice 轮询失败只记事件（站点状态里也有），不推送。
-func pollErrorNotice(site domain.Site, err error) (domain.Event, *notify.Message) {
+// pollErrorNotice 轮询失败；failures 为含本次的连续失败次数，恰好达到 pollErrorNotifyAfter 时推送一次，其余只记事件。
+func pollErrorNotice(site domain.Site, err error, failures int) (domain.Event, *notify.Message) {
 	detail := err.Error()
 	if fetch.IsChallenge(err) {
 		detail += "；请在站点设置中启用 FlareSolverr，或给监控账号粘贴同一 IP/UA 获取的 cf_clearance Cookie"
@@ -86,12 +94,21 @@ func pollErrorNotice(site domain.Site, err error) (domain.Event, *notify.Message
 	if errors.Is(err, provider.ErrSiteMaintenance) {
 		detail += "；站点本身停机，恢复前会持续失败，无需处理"
 	}
-	return domain.Event{Type: domain.EventPollError, SiteID: site.ID, Title: site.Name + " 轮询失败", Detail: detail}, nil
+	event := domain.Event{Type: domain.EventPollError, SiteID: site.ID, Title: site.Name + " 轮询失败", Detail: detail}
+	if failures != pollErrorNotifyAfter {
+		return event, nil
+	}
+	event.Title = fmt.Sprintf("%s 轮询连续失败 %d 次", site.Name, failures)
+	return event, &notify.Message{Event: string(event.Type), Title: event.Title, Body: "恢复前监控不到补货。\n" + detail, URL: site.BaseURL}
 }
 
-// pollRecoveredNotice 之前失败的站点轮询恢复：只记事件。
+// pollRecoveredNotice 之前失败的站点轮询恢复；推送过失败的才推送恢复，随「轮询失败」一起订阅。
 func pollRecoveredNotice(site domain.Site) (domain.Event, *notify.Message) {
-	return domain.Event{Type: domain.EventPollRecovered, SiteID: site.ID, Title: site.Name + " 轮询恢复", Detail: "上次错误：" + site.LastError}, nil
+	event := domain.Event{Type: domain.EventPollRecovered, SiteID: site.ID, Title: site.Name + " 轮询恢复", Detail: "上次错误：" + site.LastError}
+	if site.ConsecutiveFail < pollErrorNotifyAfter {
+		return event, nil
+	}
+	return event, &notify.Message{Event: string(domain.EventPollError), Title: event.Title, Body: fmt.Sprintf("此前连续失败 %d 次。\n%s", site.ConsecutiveFail, event.Detail), URL: site.BaseURL}
 }
 
 // orderNotice 锁单结果；试下单无论成败都只记事件不推送。
