@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -102,14 +103,27 @@ func (c *ChromeClient) CloseIdleConnections() {
 	}
 }
 
+// traceChromeFirst 给探针的第一个请求挂上 fhttp 的 httptrace。
+// 经 HTTP 代理建连时，CONNECT 沿用同一个 ctx，也会触发 WroteRequest / 首字节回调，而那时隧道与 TLS 都还没建好；
+// GotConn 在连到目标站点的连接可用之后才触发，所以只认它之后的回调。
 func traceChromeFirst(ctx context.Context) context.Context {
 	probe := claimFirst(ctx)
 	if probe == nil {
 		return ctx
 	}
+	var connected atomic.Bool
 	return fhttptrace.WithClientTrace(ctx, &fhttptrace.ClientTrace{
-		WroteRequest:         func(fhttptrace.WroteRequestInfo) { probe.markWrote() },
-		GotFirstResponseByte: probe.markFirstByte,
+		GotConn: func(fhttptrace.GotConnInfo) { connected.Store(true) },
+		WroteRequest: func(fhttptrace.WroteRequestInfo) {
+			if connected.Load() {
+				probe.markWrote()
+			}
+		},
+		GotFirstResponseByte: func() {
+			if connected.Load() {
+				probe.markFirstByte()
+			}
+		},
 	})
 }
 

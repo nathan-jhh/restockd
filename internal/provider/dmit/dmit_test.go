@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -501,32 +502,39 @@ func TestCancelOrderViaKernelProducts(t *testing.T) {
 		}
 	})
 
-	t.Run("active service found via FlareSolverr-wrapped JSON is cancelled", func(t *testing.T) {
-		posts := 0
-		srv := cancelServer(t, func(w http.ResponseWriter) {
-			_, _ = w.Write([]byte(`<html><head></head><body><pre style="word-wrap: break-word;">` + strings.ReplaceAll(kernelJSON, `"`, "&quot;") + `</pre></body></html>`))
-		}, jsRendered, &posts)
-		defer srv.Close()
-		raw, _ := New(domain.Site{Kind: Kind, BaseURL: srv.URL})
-		if err := raw.(*Provider).CancelOrder(context.Background(), newTestEnv(t, srv.URL, nil), domain.OrderResult{InvoiceID: "12820000"}); err != nil {
-			t.Fatalf("cancel active service: %v", err)
-		}
-		if posts != 1 {
-			t.Fatalf("expected 1 cancel post, got %d", posts)
-		}
-	})
+	// 订单付款后仍是「已锁单」：非待开通的服务一律不提交取消，哪怕取消页给了表单。
+	for _, status := range []string{"active", "Suspended", "cancelled", ""} {
+		t.Run("service with status "+strconv.Quote(status)+" is never cancelled", func(t *testing.T) {
+			posts := 0
+			body := `{"result":"success","data":{"items":[{"id":222700,"status":"` + status + `"}]}}`
+			srv := cancelServer(t, func(w http.ResponseWriter) {
+				// 经 FlareSolverr 取回时 JSON 包在 <pre> 里。
+				_, _ = w.Write([]byte(`<html><head></head><body><pre style="word-wrap: break-word;">` + strings.ReplaceAll(body, `"`, "&quot;") + `</pre></body></html>`))
+			}, jsRendered, &posts)
+			defer srv.Close()
+			raw, _ := New(domain.Site{Kind: Kind, BaseURL: srv.URL})
+			err := raw.(*Provider).CancelOrder(context.Background(), newTestEnv(t, srv.URL, nil), domain.OrderResult{InvoiceID: "12820000"})
+			if !errors.Is(err, provider.ErrNotSupported) || !strings.Contains(err.Error(), "222700") {
+				t.Fatalf("expected ErrNotSupported for service 222700, got %v", err)
+			}
+			if posts != 0 {
+				t.Fatalf("service must not be cancelled, got %d posts", posts)
+			}
+		})
+	}
 
-	t.Run("falls back to classic services HTML when kernel endpoint is missing", func(t *testing.T) {
+	t.Run("HTML fallback has no status and is never cancelled", func(t *testing.T) {
 		posts := 0
 		srv := cancelServer(t, func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
 			`<html><body><a href="/logout.php">Logout</a><a href="clientarea.php?action=productdetails&amp;id=1001">svc</a></body></html>`, &posts)
 		defer srv.Close()
 		raw, _ := New(domain.Site{Kind: Kind, BaseURL: srv.URL})
-		if err := raw.(*Provider).CancelOrder(context.Background(), newTestEnv(t, srv.URL, nil), domain.OrderResult{InvoiceID: "555"}); err != nil {
-			t.Fatalf("cancel via HTML fallback: %v", err)
+		err := raw.(*Provider).CancelOrder(context.Background(), newTestEnv(t, srv.URL, nil), domain.OrderResult{InvoiceID: "555"})
+		if !errors.Is(err, provider.ErrNotSupported) || !strings.Contains(err.Error(), "1001") {
+			t.Fatalf("expected ErrNotSupported for service 1001, got %v", err)
 		}
-		if posts != 1 {
-			t.Fatalf("expected 1 cancel post, got %d", posts)
+		if posts != 0 {
+			t.Fatalf("service must not be cancelled, got %d posts", posts)
 		}
 	})
 
