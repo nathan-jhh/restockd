@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/genguzzz/restockd/internal/domain"
@@ -133,7 +134,7 @@ func orderNotice(site domain.Site, order domain.Order) (domain.Event, *notify.Me
 	if order.Spec.DryRun {
 		return event, nil
 	}
-	body := order.Error
+	body := orderErrorText(order.Error)
 	var qrs []notify.QRCode
 	if order.Status != domain.OrderFailed {
 		body = fmt.Sprintf("周期 %s · 数量 %d · 优惠码 %s\n应付 %s\n订单 %s · 账单 %s，请尽快支付", order.Spec.Cycle, order.Spec.Qty, cmp.Or(order.Spec.Coupon, "无"), order.Result.Total,
@@ -141,6 +142,24 @@ func orderNotice(site domain.Site, order domain.Order) (domain.Event, *notify.Me
 		qrs = renderNotifyQRs(site, order)
 	}
 	return event, &notify.Message{Title: event.Title, Body: body, URL: order.Result.PayURL, QRs: qrs}
+}
+
+// orderErrorText 锁单失败的推送正文：验证码没通过时先用中文说清结果，原始错误附在后面供排查。
+// 站点只在验证码通过后才生成账单，所以这类失败不会留下待付账单。
+func orderErrorText(raw string) string {
+	if !strings.Contains(raw, "solve "+string(solver.KindTurnstile)+": ") && !strings.Contains(raw, "solve "+string(solver.KindImage)+": ") {
+		return raw
+	}
+	summary := "验证码没有通过"
+	if _, manual, ok := strings.Cut(raw, "manual: "); ok {
+		switch {
+		case strings.Contains(manual, solver.ErrChallengeCancelled.Error()):
+			summary = "验证码自动求解失败，人工验证又被取消"
+		case strings.Contains(manual, context.DeadlineExceeded.Error()):
+			summary = "验证码自动求解失败，人工验证超时没人处理"
+		}
+	}
+	return summary + "，这一单没有生成账单。\n原始错误：" + raw
 }
 
 func renderNotifyQRs(site domain.Site, order domain.Order) []notify.QRCode {
@@ -192,5 +211,5 @@ func challengeNotice(pending solver.Pending, publicURL string) (domain.Event, *n
 	}
 	challenge := pending.Challenge
 	return domain.Event{Type: domain.EventChallenge, SiteID: challenge.SiteID, Title: "需要人工验证: " + challenge.Purpose, Detail: fmt.Sprintf("%s，%s 前处理", challenge.Kind, pending.ExpiresAt.Local().Format("15:04:05"))},
-		&notify.Message{Title: "需要人工验证 " + string(challenge.Kind), Body: challenge.Purpose + "\n请在过期前打开收件箱粘贴 token / Cookie", URL: link}
+		&notify.Message{Title: "需要人工验证 " + string(challenge.Kind), Body: fmt.Sprintf("%s\n自动验证没有通过，请在 %s 前打开收件箱处理，过期后这次操作会失败", challenge.Purpose, pending.ExpiresAt.Local().Format("15:04:05")), URL: link}
 }

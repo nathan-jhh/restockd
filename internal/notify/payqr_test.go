@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -137,6 +138,20 @@ func TestTelegramSendMediaGroup(t *testing.T) {
 	}
 	if !strings.Contains(gotMedia, "attach://qr0") || !strings.Contains(gotMedia, "attach://qr1") {
 		t.Fatalf("unexpected media json: %q", gotMedia)
+	}
+
+	// 整个相册只能有一条 caption，否则 Telegram 聊天界面不显示说明；这一条要按顺序标清每张码。
+	var media []map[string]string
+	if err := json.Unmarshal([]byte(gotMedia), &media); err != nil || len(media) != 2 {
+		t.Fatalf("decode media: %v (%q)", err, gotMedia)
+	}
+	if _, ok := media[1]["caption"]; ok {
+		t.Fatalf("second photo must not carry a caption: %q", media[1]["caption"])
+	}
+	for _, want := range []string{"USVPS24 锁单成功", "应付 70.00 CNY", "第 1 张：<b>支付宝扫码</b>", "第 2 张：<b>微信扫码</b>", "https://usvps24.com/invoices/1"} {
+		if !strings.Contains(media[0]["caption"], want) {
+			t.Fatalf("album caption missing %q: %q", want, media[0]["caption"])
+		}
 	}
 }
 

@@ -352,10 +352,10 @@ func (t *Telegram) sendMediaGroup(ctx context.Context, base string, message Mess
 			"media":      "attach://" + field,
 			"parse_mode": "HTML",
 		}
+		// 只给第一张写说明：相册里有两张以上带 caption 时，Telegram 聊天界面一条都不显示，
+		// 用户就分不清哪张是支付宝、哪张是微信。
 		if i == 0 {
-			item["caption"] = formatTelegramCaption(message, qr)
-		} else {
-			item["caption"] = formatTelegramQRLine(qr)
+			item["caption"] = formatTelegramCaption(message, photos...)
 		}
 		media = append(media, item)
 	}
@@ -420,9 +420,18 @@ func formatTelegramQRLine(qr QRCode) string {
 	return line
 }
 
-func formatTelegramCaption(message Message, qr QRCode) string {
+// formatTelegramCaption 图片说明；多张图时按相册顺序逐张标注「第 N 张」。
+func formatTelegramCaption(message Message, qrs ...QRCode) string {
 	titleLine := "<b>" + html.EscapeString(message.Title) + "</b>"
-	qrLine := formatTelegramQRLine(qr)
+	qrLines := make([]string, 0, len(qrs))
+	for i, qr := range qrs {
+		line := formatTelegramQRLine(qr)
+		if len(qrs) > 1 {
+			line = fmt.Sprintf("第 %d 张：%s", i+1, line)
+		}
+		qrLines = append(qrLines, line)
+	}
+	qrLine := strings.Join(qrLines, "\n")
 	linkLine := ""
 	if isHTTPURL(message.URL) {
 		linkLine = `<a href="` + html.EscapeString(message.URL) + `">打开付款链接</a>`
