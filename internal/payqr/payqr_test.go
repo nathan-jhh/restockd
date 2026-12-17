@@ -2,6 +2,7 @@ package payqr
 
 import (
 	"bytes"
+	"encoding/hex"
 	"image/png"
 	"strings"
 	"testing"
@@ -122,5 +123,27 @@ func TestFallbackFromPayURL(t *testing.T) {
 	invQRs := FallbackFromPayURL("https://www.dmit.io/viewinvoice.php?id=12909856", "https://www.dmit.io", "stripe_next")
 	if len(invQRs) != 1 || invQRs[0].Kind != domain.PayQRInvoice || invQRs[0].Label != "账单付款页" {
 		t.Fatalf("unexpected invoice fallback: %+v", invQRs)
+	}
+}
+
+func TestIgnoreIncompleteAlipayTemplateAndExtractWechatScanURL(t *testing.T) {
+	html := `<html><head><title>微信支付</title></head><body><script>
+	var tpl1 = 'alipays://platformapi/startapp?appId=20000067&url=' + encodeURIComponent(x);
+	var tpl2 = 'alipays://platformapi/startapp?appId=60000050&url=' + encodeURIComponent(y);
+	var scanUrl = 'https://api.ac974.cn/index/pay.waph5pay/pay/id/TY2612170001.html?go=1';
+	var remaining = parseInt('820', 10);
+	</script></body></html>`
+	qrs := ExtractFromResponse("https://api.ac974.cn/index/pay.waph5pay/pay/id/TY2612170001.html", []byte(html), "https://usvps24.com", "qianjimiao.wechat")
+	if len(qrs) != 1 || qrs[0].Kind != domain.PayQRWechat || !qrs[0].Native || qrs[0].Content != "https://api.ac974.cn/index/pay.waph5pay/pay/id/TY2612170001.html?go=1" {
+		t.Fatalf("expected single wechat scanUrl without broken alipay templates, got %+v", qrs)
+	}
+}
+
+func TestQianjimiaoParasHexZeroHopDecode(t *testing.T) {
+	inner := "qrtype=zfb&code_img_url=/wxcode.images?wxurl=http%3A%2F%2Fslb.qianjimiao.cn%2Fredirect.images%3Ft%3D11%26shortCode%3D20261217999"
+	u := "http://slb.qianjimiao.cn:80/pay/toPayFormSubmit.html?paras=" + hex.EncodeToString([]byte(inner))
+	qrs := FallbackFromPayURL(u, "https://usvps24.com", "qianjimiao.alipay")
+	if len(qrs) != 1 || qrs[0].Kind != domain.PayQRAlipay || !qrs[0].Native || qrs[0].Content != "http://slb.qianjimiao.cn/redirect.images?t=11&shortCode=20261217999" || qrs[0].DeepLink == "" {
+		t.Fatalf("expected zero-hop alipay qr from paras hex, got %+v", qrs)
 	}
 }

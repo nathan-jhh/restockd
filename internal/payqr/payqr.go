@@ -4,6 +4,7 @@
 package payqr
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -402,7 +403,7 @@ func ExtractFromResponse(pageURL string, body []byte, baseURL, gateway string) [
 	}
 
 	// 3b. 仅在已跨域离开商家站的第三方收银台页上，解析二维码图片参数（如 wxcode.images?wxurl=...）与 JS scanUrl
-	if !hasNative(out) && pageURL != "" && !SameOrigin(pageURL, baseURL) {
+	if !hasNativeForGateway(out, gateway) && pageURL != "" && !SameOrigin(pageURL, baseURL) {
 		out = append(out, extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway, now)...)
 	}
 
@@ -424,6 +425,9 @@ func FallbackFromPayURL(payURL, baseURL, gateway string) []domain.PayQR {
 	}
 	now := time.Now().UTC()
 	if qr, ok := buildNativeFromURL(cleaned, gateway, now); ok {
+		return Normalize([]domain.PayQR{qr})
+	}
+	if qr, ok := extractQianjimiaoParasQR(cleaned, baseURL, gateway, now); ok {
 		return Normalize([]domain.PayQR{qr})
 	}
 	if qr, ok := buildExternalCashier(cleaned, baseURL, gateway, now); ok {
@@ -511,6 +515,25 @@ func hasNative(qrs []domain.PayQR) bool {
 	return false
 }
 
+func hasNativeForGateway(qrs []domain.PayQR, gateway string) bool {
+	gw := strings.ToLower(gateway)
+	wantWechat := strings.Contains(gw, "wechat") || strings.Contains(gw, "wx")
+	wantAlipay := strings.Contains(gw, "alipay") || strings.Contains(gw, "zfb")
+	for _, qr := range qrs {
+		if !qr.Native {
+			continue
+		}
+		if wantWechat && qr.Kind != domain.PayQRWechat {
+			continue
+		}
+		if wantAlipay && qr.Kind != domain.PayQRAlipay {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func unescapeJSString(s string) string {
 	s = strings.ReplaceAll(s, `\/`, `/`)
 	s = strings.ReplaceAll(s, `\u0026`, `&`)
@@ -523,6 +546,19 @@ func buildNativeAlipay(raw, gateway string, now time.Time) (domain.PayQR, bool) 
 	cleaned, ok := SanitizeContent(raw)
 	if !ok {
 		return domain.PayQR{}, false
+	}
+	// 过滤 JS 字符串拼接模板（如 'alipays://platformapi/startapp?appId=20000067&url=' + encodeURIComponent(...)）
+	if strings.HasPrefix(strings.ToLower(cleaned), "alipays://") {
+		if strings.HasSuffix(cleaned, "=") {
+			return domain.PayQR{}, false
+		}
+		if parsed, err := url.Parse(cleaned); err == nil {
+			q := parsed.Query()
+			if (q.Has("url") && strings.TrimSpace(q.Get("url")) == "") ||
+				(q.Has("qrcode") && strings.TrimSpace(q.Get("qrcode")) == "") {
+				return domain.PayQR{}, false
+			}
+		}
 	}
 	note := "打开支付宝扫一扫直接付款"
 	var expires time.Time
@@ -570,6 +606,59 @@ func buildNativeFromURL(cleaned, gateway string, now time.Time) (domain.PayQR, b
 	}
 	if parsed, err := url.Parse(cleaned); err == nil && strings.EqualFold(parsed.Hostname(), "qr.alipay.com") {
 		return buildNativeAlipay(cleaned, gateway, now)
+	}
+	return domain.PayQR{}, false
+}
+
+// extractQianjimiaoParasQR 直接从聚合收银台跳转 URL 的十六进制 paras 参数中解码 code_img_url 里的 wxurl，
+// 避免经海外代理额外抓取国内收银台页面触发超时。
+func extractQianjimiaoParasQR(rawURL, baseURL, gateway string, now time.Time) (domain.PayQR, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || SameOrigin(rawURL, baseURL) {
+		return domain.PayQR{}, false
+	}
+	parasHex := strings.TrimSpace(parsed.Query().Get("paras"))
+	if len(parasHex) < 32 || len(parasHex) > 8192 || len(parasHex)%2 != 0 {
+		return domain.PayQR{}, false
+	}
+	decodedBytes, err := hex.DecodeString(parasHex)
+	if err != nil {
+		return domain.PayQR{}, false
+	}
+	// 按原始 '&' 拆分键值，避免 url.ParseQuery 提前反转义 code_img_url 里的 %26 截断 wxurl 参数
+	var codeImg, qrType string
+	for _, part := range strings.Split(string(decodedBytes), "&") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "code_img_url":
+			codeImg = strings.TrimSpace(v)
+		case "qrtype":
+			qrType = strings.TrimSpace(v)
+		}
+	}
+	if codeImg == "" {
+		return domain.PayQR{}, false
+	}
+	imgURL, err := url.Parse(codeImg)
+	if err != nil {
+		return domain.PayQR{}, false
+	}
+	q := imgURL.Query()
+	for _, key := range []string{"wxurl", "qrurl", "url", "text", "data"} {
+		val := strings.TrimSpace(q.Get(key))
+		if val == "" {
+			continue
+		}
+		gw := gateway
+		if gw == "" && strings.EqualFold(qrType, "zfb") {
+			gw = "qianjimiao.alipay"
+		}
+		if qr, ok := buildDirectCashierQR(val, "", baseURL, gw, now, now.Add(14*time.Minute)); ok {
+			return qr, true
+		}
 	}
 	return domain.PayQR{}, false
 }
