@@ -377,6 +377,9 @@ func (c *Client) Do(ctx context.Context, session *fetch.Session, req *fetch.Requ
 		if err == nil {
 			return resp, nil
 		}
+		if req.NoFallback {
+			return resp, err
+		}
 		reason, ok := c.fallbackReason(ctx, req, route, err)
 		if !ok {
 			return resp, err

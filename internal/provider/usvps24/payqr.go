@@ -466,7 +466,7 @@ func (p *Provider) submitWechatLaunchWithRetry(ctx context.Context, env provider
 // probeWechatHTTPQR 用微信客户端 UA（零 Cookie 隔离）探测第三方 HTTP 微信直码是否真实可达，
 // 并顺带穿透 302 / 响应页直接升级提取腾讯原生 weixin:// 扫码串。
 func (p *Provider) probeWechatHTTPQR(ctx context.Context, env provider.Env, qr domain.PayQR) (domain.PayQR, bool, string) {
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	current := qr.Content
@@ -483,6 +483,7 @@ func (p *Provider) probeWechatHTTPQR(ctx context.Context, env provider.Env, qr d
 			Method:     http.MethodGet,
 			URL:        safeURL,
 			NoRedirect: true,
+			NoFallback: true,
 		})
 		if err != nil {
 			return domain.PayQR{}, false, fmt.Sprintf("上游通道 %s 不可达", hostOf(safeURL))

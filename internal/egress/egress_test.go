@@ -361,3 +361,32 @@ func TestChromeClientPreferredAndRecoversFromCFBlock(t *testing.T) {
 		t.Fatalf("expected refreshed cf_clearance from browser, got %q", session.Cookie("cf_clearance"))
 	}
 }
+
+func TestClientNoFallbackStopsAtFirstRoute(t *testing.T) {
+	r1 := &stubClient{result: func(_ *fetch.Request) (*fetch.Response, error) {
+		return nil, errors.New("EOF")
+	}}
+	r2 := &stubClient{result: func(_ *fetch.Request) (*fetch.Response, error) {
+		return &fetch.Response{StatusCode: 200}, nil
+	}}
+	health := NewHealth()
+	client := &Client{
+		SiteID: "usvps24",
+		Routes: []Route{
+			{ID: "p1", Client: r1, Proxy: "http://127.0.0.1:7920"},
+			{ID: "p2", Client: r2, Proxy: "http://127.0.0.1:7921"},
+		},
+		Health: health,
+	}
+	_, err := client.Do(context.Background(), nil, &fetch.Request{
+		Method:     http.MethodGet,
+		URL:        "https://h5.qingmpay.com/sdkServer/prepay",
+		NoFallback: true,
+	})
+	if err == nil || r1.calls != 1 || r2.calls != 0 {
+		t.Fatalf("NoFallback must fail immediately on first route without touching r2: err=%v r1=%d r2=%d", err, r1.calls, r2.calls)
+	}
+	if wait := health.Cooling("usvps24", "p1", "https://h5.qingmpay.com/sdkServer/prepay"); wait != 0 {
+		t.Fatalf("NoFallback probe must not cool route p1, got %v", wait)
+	}
+}
