@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -154,9 +155,9 @@ func orderErrorText(raw string) string {
 	if _, manual, ok := strings.Cut(raw, "manual: "); ok {
 		switch {
 		case strings.Contains(manual, solver.ErrChallengeCancelled.Error()):
-			summary = "验证码自动求解失败，人工验证又被取消"
+			summary = "自动验证没有通过，等待处理时被取消"
 		case strings.Contains(manual, context.DeadlineExceeded.Error()):
-			summary = "验证码自动求解失败，人工验证超时没人处理"
+			summary = "自动验证没有通过，等待时间已过"
 		}
 	}
 	return summary + "，这一单没有生成账单。\n原始错误：" + raw
@@ -203,13 +204,32 @@ func loginFailedNotice(account domain.Account, err error) (domain.Event, *notify
 	return domain.Event{Type: domain.EventAccount, SiteID: account.SiteID, Title: title, Detail: err.Error()}, &notify.Message{Title: title, Body: body}
 }
 
-// challengeNotice 人工验证挂起，链接指向收件箱（配置了 PublicURL 时）。
+// challengeNotice 自动验证没通过。图片验证码照图输入字符即可，链接指向收件箱（配置了 PublicURL 时）；
+// 其余类型要从开发者工具取 token，对多数人不现实，直接建议去官网操作，链接指向站点首页。
 func challengeNotice(pending solver.Pending, publicURL string) (domain.Event, *notify.Message) {
 	link := ""
 	if publicURL != "" {
 		link = publicURL + "/challenges"
 	}
 	challenge := pending.Challenge
+	expires := pending.ExpiresAt.Local().Format("15:04:05")
+	title, body := "需要输入图片验证码", fmt.Sprintf("%s\n自动识别没有成功，请在 %s 前打开页面照图输入字符", challenge.Purpose, expires)
+	if challenge.Kind != solver.KindImage {
+		title = "自动验证没有通过"
+		body = fmt.Sprintf("%s\n这次操作没有完成，你可以不处理，%s 会自动结束。急用的话请到官网自己操作", challenge.Purpose, expires)
+		if home := siteHome(challenge.PageURL); home != "" {
+			link = home
+		}
+	}
 	return domain.Event{Type: domain.EventChallenge, SiteID: challenge.SiteID, Title: "需要人工验证: " + challenge.Purpose, Detail: fmt.Sprintf("%s，%s 前处理", challenge.Kind, pending.ExpiresAt.Local().Format("15:04:05"))},
-		&notify.Message{Title: "需要人工验证 " + string(challenge.Kind), Body: fmt.Sprintf("%s\n自动验证没有通过，请在 %s 前打开收件箱处理，过期后这次操作会失败", challenge.Purpose, pending.ExpiresAt.Local().Format("15:04:05")), URL: link}
+		&notify.Message{Title: title, Body: body, URL: link}
+}
+
+// siteHome 取页面地址的站点首页；不是完整的 http(s) 地址时返回空串。
+func siteHome(pageURL string) string {
+	u, err := url.Parse(pageURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + "/"
 }

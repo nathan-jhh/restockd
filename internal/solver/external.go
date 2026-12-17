@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,7 +36,20 @@ type ExternalSolver struct {
 	// RequireProxy 仅代理策略（homelab fork）：需要联网的验证码（非图片）没有出口代理时不发给求解服务，
 	// 否则求解服务的浏览器会直连。
 	RequireProxy bool
+	// RetryDelay 求解服务报失败后、再试一次前的等待；0 用默认值。
+	RetryDelay time.Duration
 }
+
+// 求解服务报失败（Cloudflare 的通用错误码、超时没出 token 等）多半是偶发，换一个新浏览器再试常能通过，
+// 所以先自动重试再转人工。总时长要给后面的人工等待留余地（锁单总超时 8 分钟，人工默认 5 分钟）。
+const (
+	externalMaxAttempts = 3
+	externalRetryBudget = 100 * time.Second // 超过这么久就不再开始新的一次
+	externalRetryDelay  = 2 * time.Second
+)
+
+// errSolveFailed 求解服务正常响应，但这次没解出来：只有这种错误值得重试。
+var errSolveFailed = errors.New("solve failed")
 
 // ErrProxyRequired 仅代理策略下，需要联网的验证码没有带出口代理。
 var ErrProxyRequired = errors.New("external solver: proxy required (direct egress disabled)")
@@ -55,8 +69,31 @@ type externalResponse struct {
 	Error     string `json:"error"`
 }
 
-// Solve 实现 Solver。
+// Solve 实现 Solver：联网验证码没解出来时自动重试；图片验证码重试同一张图结果不变，由 provider 换图。
 func (s *ExternalSolver) Solve(ctx context.Context, challenge Challenge) (Solution, error) {
+	started := time.Now()
+	delay := s.RetryDelay
+	if delay <= 0 {
+		delay = externalRetryDelay
+	}
+	for attempt := 1; ; attempt++ {
+		solution, err := s.solveOnce(ctx, challenge)
+		if err == nil || challenge.Kind == KindImage || !errors.Is(err, errSolveFailed) {
+			return solution, err
+		}
+		if attempt == externalMaxAttempts || time.Since(started) > externalRetryBudget {
+			return Solution{}, fmt.Errorf("tried %d times: %w", attempt, err)
+		}
+		slog.Warn("captcha solve failed, retrying", "site", challenge.SiteID, "kind", challenge.Kind, "purpose", challenge.Purpose, "attempt", attempt, "err", err)
+		select {
+		case <-ctx.Done():
+			return Solution{}, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (s *ExternalSolver) solveOnce(ctx context.Context, challenge Challenge) (Solution, error) {
 	if s.RequireProxy && strings.TrimSpace(challenge.Proxy) == "" && challenge.Kind != KindImage {
 		egress.CountProxyMissing()
 		return Solution{}, fmt.Errorf("%s on %s: %w", challenge.Kind, challenge.PageURL, ErrProxyRequired)
@@ -102,6 +139,9 @@ func (s *ExternalSolver) Solve(ctx context.Context, challenge Challenge) (Soluti
 	var parsed externalResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Solution{}, fmt.Errorf("decode: %w (http %d)", err, resp.StatusCode)
+	}
+	if parsed.Error != "" && resp.StatusCode == http.StatusOK {
+		return Solution{}, fmt.Errorf("%w: %s", errSolveFailed, parsed.Error)
 	}
 	if parsed.Error != "" || resp.StatusCode >= 400 {
 		return Solution{}, fmt.Errorf("http %d: %s", resp.StatusCode, parsed.Error)

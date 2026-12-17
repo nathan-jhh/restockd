@@ -117,6 +117,15 @@ const canSubmit = (id: string): boolean => {
   return Boolean(form.token.trim() || form.cookies.trim())
 }
 
+const homeOf = (pending: PendingChallenge): string => {
+  try {
+    const url = new URL(pending.challenge.page_url)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : ''
+  } catch {
+    return ''
+  }
+}
+
 const submit = async (pending: PendingChallenge) => {
   const form = formOf(pending.id)
   if (!canSubmit(pending.id)) {
@@ -144,7 +153,7 @@ onMounted(() => {
 
 <template>
   <div class="page">
-    <PageHeader title="人工验证" subtitle="自动求解器（FlareSolverr / 外部服务）失败时的兜底收件箱，请在过期前提交">
+    <PageHeader title="人工验证" subtitle="自动验证多次没通过时会出现在这里；图片验证码照图输入，其余可以不处理，急用请到官网自己操作">
       <n-button :loading="loading" @click="run()">
         <template #icon><n-icon><RefreshOutline /></n-icon></template>
         刷新
@@ -174,60 +183,75 @@ onMounted(() => {
               {{ countdownText(remainingSeconds(pending)) }}
             </n-text>
           </template>
-          <div class="meta">
-            <div class="meta-row">
-              <n-text depth="3">站点</n-text>
-              <span>{{ siteNames[pending.challenge.site_id] ?? pending.challenge.site_id }}</span>
-            </div>
-            <div class="meta-row">
-              <n-text depth="3">页面</n-text>
-              <a :href="pending.challenge.page_url" target="_blank" rel="noopener noreferrer" class="link">{{ pending.challenge.page_url }}</a>
-            </div>
-            <div v-if="pending.challenge.image" class="meta-row">
-              <n-text depth="3">图片</n-text>
+          <template v-if="pending.challenge.kind === 'image'">
+            <div v-if="pending.challenge.image" class="meta">
               <img :src="`data:image/png;base64,${pending.challenge.image}`" alt="验证码" class="code-img" />
             </div>
-            <div v-if="pending.challenge.site_key" class="meta-row">
-              <n-text depth="3">site_key</n-text>
-              <span class="key">
-                <code>{{ pending.challenge.site_key }}</code>
-                <n-button text size="tiny" @click="copy(pending.challenge.site_key ?? '')">
-                  <template #icon><n-icon><CopyOutline /></n-icon></template>
-                </n-button>
-              </span>
-            </div>
-            <div v-if="pending.challenge.action" class="meta-row">
-              <n-text depth="3">action</n-text>
-              <code>{{ pending.challenge.action }}</code>
-            </div>
-            <div class="meta-row">
-              <n-text depth="3">时间</n-text>
-              <span>{{ formatDateTime(pending.created_at) }} → {{ formatDateTime(pending.expires_at) }}</span>
-            </div>
-          </div>
-          <n-text depth="3" class="help">{{ pending.challenge.invisible ? invisibleHelp : kindHelp[pending.challenge.kind] }}</n-text>
-          <n-form label-placement="top" size="small" class="solve-form">
-            <n-form-item v-if="pending.challenge.kind === 'image'" label="验证码">
-              <n-input v-model:value="formOf(pending.id).token" placeholder="输入图片中的字符" @keydown.enter.prevent="submit(pending)" />
-            </n-form-item>
-            <n-form-item v-else label="Token">
-              <n-input v-model:value="formOf(pending.id).token" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="粘贴验证 token" />
-            </n-form-item>
+            <n-text depth="3" class="help">{{ kindHelp.image }}</n-text>
+            <n-form label-placement="top" size="small" class="solve-form">
+              <n-form-item label="验证码">
+                <n-input v-model:value="formOf(pending.id).token" placeholder="输入图片中的字符" @keydown.enter.prevent="submit(pending)" />
+              </n-form-item>
+            </n-form>
+          </template>
+          <template v-else>
+            <p class="guide">
+              自动验证没有通过，这次操作没有完成。你可以不处理，倒计时结束后会自动结束。急用的话请到官网自己操作<template v-if="homeOf(pending)">：<a
+                :href="homeOf(pending)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="link"
+              >{{ homeOf(pending) }}</a></template>
+            </p>
             <n-collapse>
-              <n-collapse-item title="更多" :name="`more-${pending.id}`">
-                <n-form-item label="Cookie">
-                  <n-input v-model:value="formOf(pending.id).cookies" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" placeholder="可选" />
-                </n-form-item>
-                <n-form-item label="User-Agent">
-                  <UserAgentInput v-model:value="formOf(pending.id).userAgent" placeholder="可选" />
-                </n-form-item>
+              <n-collapse-item title="高级：手动粘贴 token" :name="`advanced-${pending.id}`">
+                <div class="meta">
+                  <div class="meta-row">
+                    <n-text depth="3">站点</n-text>
+                    <span>{{ siteNames[pending.challenge.site_id] ?? pending.challenge.site_id }}</span>
+                  </div>
+                  <div class="meta-row">
+                    <n-text depth="3">页面</n-text>
+                    <a :href="pending.challenge.page_url" target="_blank" rel="noopener noreferrer" class="link">{{ pending.challenge.page_url }}</a>
+                  </div>
+                  <div v-if="pending.challenge.site_key" class="meta-row">
+                    <n-text depth="3">site_key</n-text>
+                    <span class="key">
+                      <code>{{ pending.challenge.site_key }}</code>
+                      <n-button text size="tiny" @click="copy(pending.challenge.site_key ?? '')">
+                        <template #icon><n-icon><CopyOutline /></n-icon></template>
+                      </n-button>
+                    </span>
+                  </div>
+                  <div v-if="pending.challenge.action" class="meta-row">
+                    <n-text depth="3">action</n-text>
+                    <code>{{ pending.challenge.action }}</code>
+                  </div>
+                  <div class="meta-row">
+                    <n-text depth="3">时间</n-text>
+                    <span>{{ formatDateTime(pending.created_at) }} → {{ formatDateTime(pending.expires_at) }}</span>
+                  </div>
+                </div>
+                <n-text depth="3" class="help">{{ pending.challenge.invisible ? invisibleHelp : kindHelp[pending.challenge.kind] }}</n-text>
+                <n-form label-placement="top" size="small" class="solve-form">
+                  <n-form-item label="Token">
+                    <n-input v-model:value="formOf(pending.id).token" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="粘贴验证 token" />
+                  </n-form-item>
+                  <n-form-item label="Cookie">
+                    <n-input v-model:value="formOf(pending.id).cookies" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" placeholder="可选" />
+                  </n-form-item>
+                  <n-form-item label="User-Agent">
+                    <UserAgentInput v-model:value="formOf(pending.id).userAgent" placeholder="可选" />
+                  </n-form-item>
+                </n-form>
               </n-collapse-item>
             </n-collapse>
-          </n-form>
+          </template>
           <template #action>
             <n-space justify="end">
               <ConfirmButton text="放弃" confirm="放弃后对应任务将失败，确定？" :action="() => cancel(pending)" />
               <n-button
+                v-if="pending.challenge.kind === 'image' || canSubmit(pending.id)"
                 type="primary"
                 size="small"
                 :disabled="!canSubmit(pending.id)"
@@ -249,6 +273,10 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr));
   gap: 14px;
+}
+.guide {
+  margin: 0 0 12px;
+  line-height: 1.7;
 }
 .purpose {
   word-break: break-word;
