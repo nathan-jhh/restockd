@@ -164,7 +164,7 @@ func (s *Server) buildProductDTO(ctx context.Context, product domain.Product) (p
 	markSince := time.Now().Add(-s.engine.Settings().Orders.MarkTTL())
 	if state, ok := orders[key]; ok && !state.Last.CreatedAt.Before(markSince) {
 		last := state.Last
-		dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, ProductName: last.ProductName, Status: last.Status, CreatedAt: last.CreatedAt, Total: &last.Result.Total, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, InvoiceID: last.Result.InvoiceID, Error: last.Error}
+		dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, ProductName: last.ProductName, Status: last.Status, CreatedAt: last.CreatedAt, Total: &last.Result.Total, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, Paid: last.Result.Paid, InvoiceID: last.Result.InvoiceID, Error: last.Error}
 	}
 	if state, ok := orders[key]; ok && !state.LastPlacedAt.Before(markSince) {
 		dto.LastPlacedAt = &state.LastPlacedAt
@@ -206,6 +206,7 @@ type orderSummary struct {
 	Total       *domain.Money      `json:"total,omitempty"`
 	PayURL      string             `json:"pay_url,omitempty"`
 	PayQRs      []domain.PayQR     `json:"pay_qrs,omitempty"`
+	Paid        bool               `json:"paid,omitempty"`
 	InvoiceID   string             `json:"invoice_id,omitempty"`
 	Error       string             `json:"error,omitempty"`
 }
@@ -294,7 +295,7 @@ func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
 		dto := productDTO{Product: normalizeProductForAPI(product), Watched: watched[key], Hidden: hidden[key]}
 		if state, ok := orders[key]; ok && !state.Last.CreatedAt.Before(markSince) {
 			last := state.Last
-			dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, ProductName: last.ProductName, Status: last.Status, CreatedAt: last.CreatedAt, Total: &last.Result.Total, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, InvoiceID: last.Result.InvoiceID, Error: last.Error}
+			dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, ProductName: last.ProductName, Status: last.Status, CreatedAt: last.CreatedAt, Total: &last.Result.Total, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, Paid: last.Result.Paid, InvoiceID: last.Result.InvoiceID, Error: last.Error}
 		}
 		if state, ok := orders[key]; ok && !state.LastPlacedAt.Before(markSince) {
 			dto.LastPlacedAt = &state.LastPlacedAt
@@ -662,6 +663,10 @@ func (s *Server) handleOrderPayQRPNG(w http.ResponseWriter, r *http.Request) {
 	order, err := s.store.GetOrder(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
+		return
+	}
+	if order.Status != domain.OrderPlaced || order.Result.Paid {
+		writeError(w, http.StatusNotFound, "order has nothing to pay")
 		return
 	}
 	qrs := order.Result.PayQRs

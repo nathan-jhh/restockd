@@ -805,7 +805,6 @@ func (p *Provider) PlaceOrder(ctx context.Context, env provider.Env, spec domain
 			codes = append(codes, code)
 			timings.Lap("image_code")
 		}
-		submittedAt := time.Now().UTC()
 		resp, err := p.postJSON(ctx, env, "/cart/checkout", payload, version)
 		if err != nil {
 			logOf(env).Warn("usvps24 checkout request failed", "product", spec.ProductID, "attempt", attempt, "err", err)
@@ -813,11 +812,6 @@ func (p *Provider) PlaceOrder(ctx context.Context, env provider.Env, spec domain
 		}
 		timings.Lap("submit")
 		result, err = parseCheckoutResult(resp, p.baseURL, quote)
-		if err == nil && result.InvoiceID == "" {
-			if foundID := p.lookupRecentInvoiceID(ctx, env, quote.Total, submittedAt); foundID != "" {
-				result.InvoiceID = foundID
-			}
-		}
 		logOf(env).Info("usvps24 checkout",
 			"product", spec.ProductID,
 			"cycle", spec.Cycle,

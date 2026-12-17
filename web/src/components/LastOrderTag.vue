@@ -6,7 +6,7 @@ import { NButton, NIcon, NSpace, NTag, NTooltip } from 'naive-ui'
 import { QrCodeOutline } from '@vicons/ionicons5'
 import type { LastOrder, Order } from '@/api/types'
 import { metaOf, orderStatusMeta, type TagMeta } from '@/utils/labels'
-import { safeHttpUrl } from '@/utils/url'
+import { isPayable, safeHttpUrl } from '@/utils/url'
 import PayQRModal, { type PayQRTarget } from './PayQRModal.vue'
 import TimeAgo from './TimeAgo.vue'
 
@@ -21,7 +21,7 @@ const meta = computed<TagMeta>(() => {
 })
 
 const payUrl = computed(() => safeHttpUrl(props.order.pay_url))
-const canScan = computed(() => props.order.status === 'placed' && Boolean(payUrl.value || props.order.pay_qrs?.length))
+const canScan = computed(() => isPayable(props.order.status, props.order))
 
 const openQR = () => {
   qrTarget.value = {
@@ -57,7 +57,7 @@ const onUpdated = (updated: Order) => {
       扫码
     </n-button>
     <n-button
-      v-if="order.status === 'placed' && payUrl"
+      v-if="canScan && payUrl"
       tag="a"
       :href="payUrl"
       target="_blank"

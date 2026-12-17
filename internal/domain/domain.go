@@ -365,6 +365,8 @@ type OrderResult struct {
 	PayQRs    []PayQR `json:"pay_qrs,omitempty"`
 	Total     Money   `json:"total"`
 	Message   string  `json:"message,omitempty"`
+	// Paid 账单已付清（下单时用余额付清，或提取二维码时发现已付款），不需要再付款，也不出二维码。
+	Paid bool `json:"paid,omitempty"`
 }
 
 // Order 本地订单记录。

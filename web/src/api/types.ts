@@ -237,6 +237,8 @@ export interface LastOrder {
   total?: Money
   pay_url?: string
   pay_qrs?: PayQR[]
+  /** 账单已付清，不需要再付款 */
+  paid?: boolean
   invoice_id?: string
   error?: string
 }
@@ -356,6 +358,8 @@ export interface OrderResult {
   invoice_id?: string
   pay_url?: string
   pay_qrs?: PayQR[]
+  /** 账单已付清，不需要再付款 */
+  paid?: boolean
   total: Money
   message?: string
 }

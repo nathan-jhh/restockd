@@ -370,6 +370,13 @@ func (c *Client) Do(ctx context.Context, session *fetch.Session, req *fetch.Requ
 		// 全部冷却：不发请求。被限流的页面再访问只会让站点重新计时。
 		return nil, fmt.Errorf("all egress routes cooling down: %w", &fetch.RateLimitError{RetryAfter: soonest})
 	}
+	cooler := c
+	if req.ThirdParty {
+		// 冷却写进一次性的表，不影响站点。
+		scratch := *c
+		scratch.Health = NewHealth()
+		cooler = &scratch
+	}
 	var resp *fetch.Response
 	var err error
 	for i, route := range candidates {
@@ -380,7 +387,7 @@ func (c *Client) Do(ctx context.Context, session *fetch.Session, req *fetch.Requ
 		if req.NoFallback {
 			return resp, err
 		}
-		reason, ok := c.fallbackReason(ctx, req, route, err)
+		reason, ok := cooler.fallbackReason(ctx, req, route, err)
 		if !ok {
 			return resp, err
 		}

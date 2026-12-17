@@ -138,8 +138,12 @@ func orderNotice(site domain.Site, order domain.Order) (domain.Event, *notify.Me
 	body := orderErrorText(order.Error)
 	var qrs []notify.QRCode
 	if order.Status != domain.OrderFailed {
-		body = fmt.Sprintf("周期 %s · 数量 %d · 优惠码 %s\n应付 %s\n订单 %s · 账单 %s，请尽快支付", order.Spec.Cycle, order.Spec.Qty, cmp.Or(order.Spec.Coupon, "无"), order.Result.Total,
-			cmp.Or(order.Result.OrderID, "-"), cmp.Or(order.Result.InvoiceID, "-"))
+		todo := "请尽快支付"
+		if order.Result.Paid {
+			todo = "账单已付清，无需再付款"
+		}
+		body = fmt.Sprintf("周期 %s · 数量 %d · 优惠码 %s\n应付 %s\n订单 %s · 账单 %s，%s", order.Spec.Cycle, order.Spec.Qty, cmp.Or(order.Spec.Coupon, "无"), order.Result.Total,
+			cmp.Or(order.Result.OrderID, "-"), cmp.Or(order.Result.InvoiceID, "-"), todo)
 		qrs = renderNotifyQRs(site, order)
 	}
 	return event, &notify.Message{Title: event.Title, Body: body, URL: order.Result.PayURL, QRs: qrs}
@@ -164,6 +168,9 @@ func orderErrorText(raw string) string {
 }
 
 func renderNotifyQRs(site domain.Site, order domain.Order) []notify.QRCode {
+	if order.Result.Paid {
+		return nil
+	}
 	items := order.Result.PayQRs
 	if len(items) == 0 && order.Result.PayURL != "" {
 		items = payqr.FallbackFromPayURL(order.Result.PayURL, site.BaseURL, order.Spec.Gateway)

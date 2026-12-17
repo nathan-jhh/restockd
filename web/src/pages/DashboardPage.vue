@@ -12,7 +12,7 @@ import { useSites } from '@/composables/useSites'
 import { useUpdate } from '@/composables/useUpdate'
 import { hasTime, isRecent } from '@/utils/format'
 import { upsertById } from '@/utils/list'
-import { safeHttpUrl } from '@/utils/url'
+import { isPayable, safeHttpUrl } from '@/utils/url'
 import EventFeed from '@/components/EventFeed.vue'
 import MoneyText from '@/components/MoneyText.vue'
 import PageHeader from '@/components/PageHeader.vue'
@@ -37,7 +37,7 @@ const qrTarget = ref<PayQRTarget | null>(null)
 
 const pendingPayOrders = computed(() =>
   recentOrders.value
-    .filter((o) => o.status === 'placed' && Boolean(safeHttpUrl(o.result?.pay_url) || o.result?.pay_qrs?.length) && isRecent(o.created_at, RECENT_ORDER_WINDOW_MS))
+    .filter((o) => isPayable(o.status, o.result) && isRecent(o.created_at, RECENT_ORDER_WINDOW_MS))
     .slice(0, 3),
 )
 

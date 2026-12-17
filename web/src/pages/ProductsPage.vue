@@ -318,6 +318,7 @@ function applyOrderUpdate(order: Order) {
     total: order.result?.total,
     pay_url: order.result?.pay_url,
     pay_qrs: order.result?.pay_qrs,
+    paid: order.result?.paid,
     invoice_id: order.result?.invoice_id,
     error: order.error,
   }

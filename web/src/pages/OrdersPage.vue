@@ -11,7 +11,7 @@ import { useSites } from '@/composables/useSites'
 import { formatDateTime, isRecent } from '@/utils/format'
 import { metaOf, orderStatusMeta } from '@/utils/labels'
 import { upsertById } from '@/utils/list'
-import { safeHttpUrl } from '@/utils/url'
+import { isPayable, safeHttpUrl } from '@/utils/url'
 import PageHeader from '@/components/PageHeader.vue'
 import MoneyText from '@/components/MoneyText.vue'
 import CycleLabel from '@/components/CycleLabel.vue'
@@ -29,8 +29,7 @@ const { loading, run } = useAsync(async () => {
   return orders.value
 })
 
-const hasPayableQR = (row: Order) =>
-  row.status === 'placed' && Boolean(safeHttpUrl(row.result?.pay_url) || row.result?.pay_qrs?.length)
+const hasPayableQR = (row: Order) => isPayable(row.status, row.result)
 
 const openQR = (row: Order) => {
   qrTarget.value = { order: row }
