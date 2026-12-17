@@ -10,6 +10,7 @@ import (
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/egress"
 	"github.com/genguzzz/restockd/internal/fetch"
+	"github.com/genguzzz/restockd/internal/payqr"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/solver"
 	"github.com/genguzzz/restockd/internal/store"
@@ -230,6 +231,9 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 		order.Status = domain.OrderDryRun
 	default:
 		order.Status = domain.OrderPlaced
+		if len(order.Result.PayQRs) == 0 && order.Result.PayURL != "" {
+			order.Result.PayQRs = payqr.FallbackFromPayURL(order.Result.PayURL, site.BaseURL, order.Spec.Gateway)
+		}
 		if order.WatchID != "" {
 			if touchErr := e.touchWatch(ctx, order.WatchID, true); touchErr != nil {
 				e.log.Warn("update watch", "err", touchErr)
@@ -238,6 +242,14 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 	}
 	if saveErr := e.store.SaveOrder(ctx, *order); saveErr != nil {
 		e.log.Warn("save order", "err", saveErr)
+	}
+	e.bus.Publish("order", *order)
+	// 锁单已安全落盘并广播；尽力展开收银台提取原生支付宝/微信二维码，失败自动保留兜底码。
+	if order.Status == domain.OrderPlaced && e.enrichOrderPayQRs(context.WithoutCancel(e.rootCtx), site, order) {
+		if saveErr := e.store.SaveOrder(ctx, *order); saveErr != nil {
+			e.log.Warn("save order pay qr", "err", saveErr)
+		}
+		e.bus.Publish("order", *order)
 	}
 	e.log.Info("order finished",
 		"order", order.ID,
@@ -254,11 +266,11 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 		"order_id", order.Result.OrderID,
 		"invoice_id", order.Result.InvoiceID,
 		"pay_url", order.Result.PayURL,
+		"pay_qrs", len(order.Result.PayQRs),
 		"duration_ms", order.DurationMs,
 		"message", order.Result.Message,
 		"err", order.Error,
 	)
-	e.bus.Publish("order", *order)
 	event, message := orderNotice(site, *order)
 	e.recordEvent(ctx, event, message)
 }

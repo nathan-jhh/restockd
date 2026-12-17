@@ -29,6 +29,7 @@ import (
 
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/fetch"
+	"github.com/genguzzz/restockd/internal/payqr"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/provider/htmlutil"
 	"github.com/genguzzz/restockd/internal/solver"
@@ -54,7 +55,7 @@ func meta() provider.Meta {
 		Kind:            Kind,
 		Name:            "Blossom Host",
 		Description:     "blossomhost.us（自研商店）：公开 /api/catalog 监控库存，邮箱密码登录后报价 / 结账锁单（支付页保留 7 分钟）",
-		Caps:            provider.Capabilities{Catalog: true, Coupon: true, Order: true, SessionCheck: true, Login: true, Cancel: true},
+		Caps:            provider.Capabilities{Catalog: true, Coupon: true, Order: true, SessionCheck: true, Login: true, Cancel: true, PayQR: true},
 		Captcha:         []solver.Kind{solver.KindTurnstile},
 		MinInterval:     30 * time.Second,
 		DefaultInterval: 60 * time.Second,
@@ -79,6 +80,7 @@ var (
 	_ provider.SessionChecker = (*Provider)(nil)
 	_ provider.Authenticator  = (*Provider)(nil)
 	_ provider.Canceler       = (*Provider)(nil)
+	_ provider.PayQRResolver  = (*Provider)(nil)
 )
 
 // New 构造实例。
@@ -569,6 +571,34 @@ func (p *Provider) CancelOrder(ctx context.Context, env provider.Env, result dom
 		return fmt.Errorf("cancel order %s: %w", result.OrderID, rejected(err))
 	}
 	return nil
+}
+
+// ResolvePayQRs 实现 provider.PayQRResolver：跟进 Blossom 托管支付页提取支付宝二维码或免登收银台直链（保留 7 分钟）。
+func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
+	payURL := strings.TrimSpace(req.Result.PayURL)
+	if payURL == "" {
+		return nil, nil
+	}
+	ua := ""
+	if env.Session != nil {
+		ua = env.Session.UserAgent()
+	}
+	extSess, _ := fetch.NewSession(payURL, nil, ua)
+	resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: payURL})
+	var qrs []domain.PayQR
+	if err == nil && resp.StatusCode < http.StatusBadRequest {
+		qrs = payqr.ExtractFromResponse(cmp.Or(resp.URL, payURL), resp.Body, p.baseURL, cmp.Or(req.Gateway, defaultGateway))
+	}
+	if len(qrs) == 0 {
+		qrs = payqr.FallbackFromPayURL(payURL, p.baseURL, cmp.Or(req.Gateway, defaultGateway))
+	}
+	exp := time.Now().UTC().Add(7 * time.Minute)
+	for i := range qrs {
+		if qrs[i].ExpiresAt.IsZero() {
+			qrs[i].ExpiresAt = exp
+		}
+	}
+	return qrs, nil
 }
 
 // ---- transport ----

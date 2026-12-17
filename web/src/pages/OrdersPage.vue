@@ -1,32 +1,55 @@
 <script setup lang="ts">
-// 订单页：锁单记录表格，实时推送新订单 / 状态变化；已锁单的未付款订单可在站点取消
+// 订单页：锁单记录表格，实时推送新订单 / 状态变化；已锁单订单可直接扫码付款、跳转付款页或在站点取消
 import { computed, h, onMounted, ref } from 'vue'
-import { NButton, NCard, NDataTable, NEllipsis, NIcon, NTag, NText, type DataTableColumns } from 'naive-ui'
-import { OpenOutline, RefreshOutline } from '@vicons/ionicons5'
+import { NAlert, NButton, NCard, NDataTable, NEllipsis, NIcon, NSpace, NTag, NText, type DataTableColumns } from 'naive-ui'
+import { OpenOutline, QrCodeOutline, RefreshOutline } from '@vicons/ionicons5'
 import { ordersApi } from '@/api'
 import type { Order } from '@/api/types'
 import { useAsync } from '@/composables/useAsync'
 import { onLive } from '@/composables/useLive'
 import { useSites } from '@/composables/useSites'
-import { formatDateTime } from '@/utils/format'
+import { formatDateTime, isRecent } from '@/utils/format'
 import { metaOf, orderStatusMeta } from '@/utils/labels'
 import { upsertById } from '@/utils/list'
 import PageHeader from '@/components/PageHeader.vue'
 import MoneyText from '@/components/MoneyText.vue'
 import CycleLabel from '@/components/CycleLabel.vue'
 import CancelOrderButton from '@/components/CancelOrderButton.vue'
+import PayQRModal, { type PayQRTarget } from '@/components/PayQRModal.vue'
+import TimeAgo from '@/components/TimeAgo.vue'
+
+const RECENT_UNPAID_MS = 2 * 3600 * 1000
 
 const orders = ref<Order[]>([])
+const qrTarget = ref<PayQRTarget | null>(null)
 const { siteNames } = useSites()
 const { loading, run } = useAsync(async () => {
   orders.value = await ordersApi.list(200)
   return orders.value
 })
 
+const hasPayableQR = (row: Order) =>
+  row.status === 'placed' && Boolean(row.result?.pay_url || row.result?.pay_qrs?.length)
+
+const openQR = (row: Order) => {
+  qrTarget.value = { order: row }
+}
+
+const syncOrder = (order: Order) => {
+  orders.value = upsertById(orders.value, order, { prepend: true })
+  if (qrTarget.value?.order?.id === order.id) {
+    qrTarget.value = { order }
+  }
+}
+
 // 实时推送：按 id 更新，新订单插到最前
 onLive('order', (order) => {
-  orders.value = upsertById(orders.value, order, { prepend: true })
+  syncOrder(order)
 })
+
+const recentPlaced = computed(() =>
+  orders.value.filter((o) => hasPayableQR(o) && isRecent(o.created_at, RECENT_UNPAID_MS)).slice(0, 3),
+)
 
 const ellipsis = (text: string, maxWidth: number) => h(NEllipsis, { style: `max-width: ${maxWidth}px` }, { default: () => text })
 
@@ -63,21 +86,33 @@ const columns = computed<DataTableColumns<Order>>(() => [
   {
     title: '支付',
     key: 'pay_url',
-    width: 80,
-    render: (row) =>
-      row.result?.pay_url && row.status === 'placed'
-        ? h(
+    width: 150,
+    render: (row) => {
+      if (!hasPayableQR(row)) return '-'
+      const btns = [
+        h(
+          NButton,
+          { size: 'tiny', type: 'primary', onClick: () => openQR(row) },
+          { default: () => '扫码', icon: () => h(NIcon, null, { default: () => h(QrCodeOutline) }) },
+        ),
+      ]
+      if (row.result?.pay_url) {
+        btns.push(
+          h(
             NButton,
             { tag: 'a', href: row.result.pay_url, target: '_blank', rel: 'noopener noreferrer', size: 'tiny', type: 'primary', secondary: true },
-            { default: () => '去付款', icon: () => h(NIcon, null, { default: () => h(OpenOutline) }) },
-          )
-        : '-',
+            { default: () => '链接', icon: () => h(NIcon, null, { default: () => h(OpenOutline) }) },
+          ),
+        )
+      }
+      return h(NSpace, { size: 6, wrap: false }, { default: () => btns })
+    },
   },
   {
     title: '操作',
     key: 'actions',
     width: 90,
-    render: (row) => h(CancelOrderButton, { order: row, onCancelled: (order: Order) => (orders.value = upsertById(orders.value, order)) }),
+    render: (row) => h(CancelOrderButton, { order: row, onCancelled: (order: Order) => syncOrder(order) }),
   },
   { title: '耗时', key: 'duration_ms', width: 80, render: (row) => `${row.duration_ms} ms` },
   {
@@ -107,6 +142,30 @@ onMounted(() => {
         刷新
       </n-button>
     </PageHeader>
+
+    <n-alert v-if="recentPlaced.length > 0" type="success" :bordered="false" style="margin-bottom: 12px" title="近期锁单待付款">
+      <div class="recent-list">
+        <div v-for="item in recentPlaced" :key="item.id" class="recent-row">
+          <div class="recent-info">
+            <n-text strong>[{{ siteNames[item.site_id] ?? item.site_id }}] {{ item.product_name || item.product_id }}</n-text>
+            <n-text depth="3" style="font-size: 12px">
+              <MoneyText :money="item.result?.total" strong /> · <TimeAgo :value="item.created_at" />
+              <template v-if="item.result?.pay_qrs?.length"> · {{ item.result.pay_qrs.map((q) => q.label).join(' / ') }}</template>
+            </n-text>
+          </div>
+          <n-space :size="8">
+            <n-button size="small" type="primary" @click="openQR(item)">
+              <template #icon><n-icon><QrCodeOutline /></n-icon></template>
+              扫码付款
+            </n-button>
+            <n-button v-if="item.result?.pay_url" tag="a" :href="item.result.pay_url" target="_blank" rel="noopener noreferrer" size="small" secondary>
+              打开链接
+            </n-button>
+          </n-space>
+        </div>
+      </div>
+    </n-alert>
+
     <n-card size="small">
       <n-data-table
         :columns="columns"
@@ -114,9 +173,32 @@ onMounted(() => {
         :loading="loading"
         :pagination="pagination"
         :row-key="(row: Order) => row.id"
-        :scroll-x="1000"
+        :scroll-x="1080"
         size="small"
       />
     </n-card>
+
+    <PayQRModal :target="qrTarget" @close="qrTarget = null" @updated="syncOrder" />
   </div>
 </template>
+
+<style scoped>
+.recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.recent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.recent-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+</style>

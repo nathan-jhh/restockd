@@ -412,7 +412,7 @@ const columns = computed<DataTableColumns<Watch>>(() => [
       </n-descriptions>
     </n-modal>
 
-    <OrderResultModal :order="order" @close="order = null" @cancelled="(value) => (order = value)" />
+    <OrderResultModal :order="order" @close="order = null" @cancelled="(value) => (order = value)" @updated="(value) => (order = value)" />
   </div>
 </template>
 

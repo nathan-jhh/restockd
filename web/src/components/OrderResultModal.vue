@@ -1,15 +1,24 @@
 <script setup lang="ts">
-// 下单 / 试下单结果：状态、金额、订单与账单号、说明、错误；已锁单时可去付款或取消订单
+// 下单 / 试下单结果：状态、金额、订单与账单号、支付二维码、说明、错误；已锁单时可直接扫码或去付款/取消
 import { computed } from 'vue'
 import { NButton, NDescriptions, NDescriptionsItem, NModal, NSpace, NTag, NText } from 'naive-ui'
 import type { Order } from '@/api/types'
+import { useSites } from '@/composables/useSites'
 import { metaOf, orderStatusMeta } from '@/utils/labels'
 import MoneyText from './MoneyText.vue'
 import CancelOrderButton from './CancelOrderButton.vue'
+import PayQRPanel from './PayQRPanel.vue'
 
 const props = defineProps<{ order: Order | null }>()
-const emit = defineEmits<{ (e: 'close'): void; (e: 'cancelled', order: Order): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'cancelled', order: Order): void
+  (e: 'updated', order: Order): void
+}>()
+
+const { sites } = useSites()
 const status = computed(() => (props.order ? metaOf(orderStatusMeta, props.order.status) : null))
+const siteKind = computed(() => sites.value.find((s) => s.id === props.order?.site_id)?.kind)
 </script>
 
 <template>
@@ -17,7 +26,7 @@ const status = computed(() => (props.order ? metaOf(orderStatusMeta, props.order
     :show="order !== null"
     preset="card"
     title="下单结果"
-    style="width: min(480px, 94vw)"
+    style="width: min(540px, 94vw)"
     @update:show="(value: boolean) => !value && emit('close')"
   >
     <n-descriptions v-if="order && status" :column="1" label-placement="left" bordered size="small">
@@ -33,6 +42,17 @@ const status = computed(() => (props.order ? metaOf(orderStatusMeta, props.order
       </n-descriptions-item>
       <n-descriptions-item label="耗时">{{ order.duration_ms }} ms</n-descriptions-item>
     </n-descriptions>
+
+    <PayQRPanel
+      v-if="order?.status === 'placed'"
+      :order-id="order.id"
+      :site-kind="siteKind"
+      :status="order.status"
+      :pay-url="order.result.pay_url"
+      :pay-qrs="order.result.pay_qrs"
+      @updated="(value: Order) => emit('updated', value)"
+    />
+
     <template v-if="order?.status === 'placed'" #footer>
       <n-space justify="end">
         <CancelOrderButton :order="order" size="medium" @cancelled="(value: Order) => emit('cancelled', value)" />

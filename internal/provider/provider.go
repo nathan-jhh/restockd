@@ -72,6 +72,8 @@ type Capabilities struct {
 	Login bool `json:"login"`
 	// Cancel 支持取消未付款订单（实现 Canceler；具体订单仍可能被站点拒绝）。
 	Cancel bool `json:"cancel"`
+	// PayQR 支持从账单页 / 收银台提取支付二维码（实现 PayQRResolver）。
+	PayQR bool `json:"pay_qr,omitempty"`
 	// ProductRefresh 支持单商品（或单商品组）快速刷新（实现 ProductRefresher）。
 	ProductRefresh bool `json:"product_refresh"`
 	// StockNeedsLogin 查询库存是否必须登录（决定监控时是否带账号会话）。
@@ -191,6 +193,24 @@ type Orderer interface {
 // ErrNotSupported 的错误并说明原因（如 WHMCS 待开通服务通常由商家按规则自动作废）。
 type Canceler interface {
 	CancelOrder(ctx context.Context, env Env, result domain.OrderResult) error
+}
+
+// PayQRRequest 提取支付二维码的上下文参数。
+type PayQRRequest struct {
+	Result domain.OrderResult
+	// Gateway 用户指定的目标支付方式（如 "antom_alipay_cn"、"qianjimiao.wechat"、"qianjimiao.alipay"）；
+	// 为空时由 Provider 按策略自动选择最合适的扫码支付方式。
+	Gateway string
+}
+
+// PayQRResolver 可选能力：锁单后从站点账单页 / 收银台提取支付二维码（支付宝 / 微信 / 免登收银台直链）。
+//
+// 实现约定：
+//   - 全程经 env.Client / env.Session（复用账号会话与代理出口；请求第三方收银台域名时不得携带商家认证 Cookie）；
+//   - 仅操作已有账单，严禁创建新订单；
+//   - 提取不到原生码时不视为致命错误，可返回已识别的外部收银台链接或空切片（由引擎用 PayURL 兜底）。
+type PayQRResolver interface {
+	ResolvePayQRs(ctx context.Context, env Env, req PayQRRequest) ([]domain.PayQR, error)
 }
 
 // SessionInfo 会话检查结果。

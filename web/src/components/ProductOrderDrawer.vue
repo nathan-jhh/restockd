@@ -151,7 +151,7 @@ const submit = async (dryRun: boolean) => {
       </template>
     </n-drawer-content>
   </n-drawer>
-  <OrderResultModal :order="result" @close="result = null" @cancelled="(value) => (result = value)" />
+  <OrderResultModal :order="result" @close="result = null" @cancelled="(value) => (result = value)" @updated="(value) => (result = value)" />
 </template>
 
 <style scoped>

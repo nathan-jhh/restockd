@@ -2,22 +2,26 @@
 // 概览页：统计卡片、最近事件（实时追加）、站点轮询状态与立即轮询
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { NAlert, NBadge, NButton, NCard, NEllipsis, NGi, NGrid, NSpin, NStatistic, NTag, NText, useMessage, useThemeVars } from 'naive-ui'
-import { eventsApi, sitesApi, statsApi } from '@/api'
-import type { AppEvent, Site, Stats } from '@/api/types'
+import { NAlert, NBadge, NButton, NCard, NEllipsis, NGi, NGrid, NIcon, NSpace, NSpin, NStatistic, NTag, NText, useMessage, useThemeVars } from 'naive-ui'
+import { QrCodeOutline } from '@vicons/ionicons5'
+import { eventsApi, ordersApi, sitesApi, statsApi } from '@/api'
+import type { AppEvent, Order, Site, Stats } from '@/api/types'
 import { useAction, useAsync, useBusy } from '@/composables/useAsync'
 import { onLive } from '@/composables/useLive'
 import { useSites } from '@/composables/useSites'
 import { useUpdate } from '@/composables/useUpdate'
-import { hasTime } from '@/utils/format'
+import { hasTime, isRecent } from '@/utils/format'
 import { upsertById } from '@/utils/list'
 import EventFeed from '@/components/EventFeed.vue'
+import MoneyText from '@/components/MoneyText.vue'
 import PageHeader from '@/components/PageHeader.vue'
+import PayQRModal, { type PayQRTarget } from '@/components/PayQRModal.vue'
 import TimeAgo from '@/components/TimeAgo.vue'
 
 const STATS_REFRESH_MS = 30000
 const STATS_DEBOUNCE_MS = 1000
 const MAX_EVENTS = 100
+const RECENT_ORDER_WINDOW_MS = 2 * 3600 * 1000
 
 const message = useMessage()
 const { state: updateState, latest: updateLatest, showBanner, dismiss: dismissUpdate, open: openUpdate } = useUpdate()
@@ -27,6 +31,29 @@ const { isBusy, track } = useBusy()
 const { sites, siteNames, loading: loadingSites } = useSites()
 const stats = ref<Stats | null>(null)
 const events = ref<AppEvent[]>([])
+const recentOrders = ref<Order[]>([])
+const qrTarget = ref<PayQRTarget | null>(null)
+
+const pendingPayOrders = computed(() =>
+  recentOrders.value
+    .filter((o) => o.status === 'placed' && Boolean(o.result?.pay_url || o.result?.pay_qrs?.length) && isRecent(o.created_at, RECENT_ORDER_WINDOW_MS))
+    .slice(0, 3),
+)
+
+async function loadRecentOrders(): Promise<void> {
+  try {
+    recentOrders.value = await ordersApi.list(20)
+  } catch {
+    // 忽略首页辅助加载失败
+  }
+}
+
+function syncOrder(order: Order): void {
+  recentOrders.value = upsertById(recentOrders.value, order, { prepend: true }).slice(0, 20)
+  if (qrTarget.value?.order?.id === order.id) {
+    qrTarget.value = { order }
+  }
+}
 
 interface StatCard {
   key: string
@@ -85,11 +112,15 @@ onLive('event', (event) => {
 })
 onLive('challenge', () => scheduleStats())
 onLive('challenge_done', () => scheduleStats())
-onLive('order', () => scheduleStats())
+onLive('order', (order) => {
+  syncOrder(order)
+  scheduleStats()
+})
 
 onMounted(() => {
   void loadStats()
   void loadEvents()
+  void loadRecentOrders()
   statsTimer = setInterval(() => void loadStats(), STATS_REFRESH_MS)
 })
 onBeforeUnmount(() => {
@@ -121,6 +152,29 @@ onBeforeUnmount(() => {
         </component>
       </n-gi>
     </n-grid>
+
+    <n-alert v-if="pendingPayOrders.length > 0" type="success" :bordered="false" class="update-banner" title="近期锁单待付款">
+      <div class="pay-list">
+        <div v-for="item in pendingPayOrders" :key="item.id" class="pay-row">
+          <div class="pay-info">
+            <n-text strong>[{{ siteNames[item.site_id] ?? item.site_id }}] {{ item.product_name || item.product_id }}</n-text>
+            <n-text depth="3" style="font-size: 12px">
+              <MoneyText :money="item.result?.total" strong /> · <TimeAgo :value="item.created_at" />
+              <template v-if="item.result?.pay_qrs?.length"> · {{ item.result.pay_qrs.map((q) => q.label).join(' / ') }}</template>
+            </n-text>
+          </div>
+          <n-space :size="8">
+            <n-button size="small" type="primary" @click="qrTarget = { order: item }">
+              <template #icon><n-icon><QrCodeOutline /></n-icon></template>
+              扫码付款
+            </n-button>
+            <n-button v-if="item.result?.pay_url" tag="a" :href="item.result.pay_url" target="_blank" rel="noopener noreferrer" size="small" secondary>
+              打开链接
+            </n-button>
+          </n-space>
+        </div>
+      </div>
+    </n-alert>
 
     <n-grid responsive="screen" cols="1 m:2" :x-gap="16" :y-gap="16">
       <n-gi>
@@ -171,6 +225,8 @@ onBeforeUnmount(() => {
         </n-card>
       </n-gi>
     </n-grid>
+
+    <PayQRModal :target="qrTarget" @close="qrTarget = null" @updated="syncOrder" />
   </div>
 </template>
 
@@ -236,5 +292,23 @@ onBeforeUnmount(() => {
 }
 .site-meta {
   font-size: 12px;
+}
+.pay-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.pay-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pay-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 </style>

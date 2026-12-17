@@ -15,6 +15,7 @@ import (
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/engine"
 	"github.com/genguzzz/restockd/internal/fetch"
+	"github.com/genguzzz/restockd/internal/payqr"
 	"github.com/genguzzz/restockd/internal/provider"
 	"github.com/genguzzz/restockd/internal/solver"
 	"github.com/genguzzz/restockd/internal/store"
@@ -161,7 +162,7 @@ func (s *Server) buildProductDTO(ctx context.Context, product domain.Product) (p
 	markSince := time.Now().Add(-s.engine.Settings().Orders.MarkTTL())
 	if state, ok := orders[key]; ok && !state.Last.CreatedAt.Before(markSince) {
 		last := state.Last
-		dto.LastOrder = &orderSummary{Status: last.Status, CreatedAt: last.CreatedAt, PayURL: last.Result.PayURL, InvoiceID: last.Result.InvoiceID, Error: last.Error}
+		dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, Status: last.Status, CreatedAt: last.CreatedAt, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, InvoiceID: last.Result.InvoiceID, Error: last.Error}
 	}
 	if state, ok := orders[key]; ok && !state.LastPlacedAt.Before(markSince) {
 		dto.LastPlacedAt = &state.LastPlacedAt
@@ -195,9 +196,12 @@ type productDTO struct {
 }
 
 type orderSummary struct {
+	OrderID   string             `json:"order_id,omitempty"`
+	SiteID    string             `json:"site_id,omitempty"`
 	Status    domain.OrderStatus `json:"status"`
 	CreatedAt time.Time          `json:"created_at"`
 	PayURL    string             `json:"pay_url,omitempty"`
+	PayQRs    []domain.PayQR     `json:"pay_qrs,omitempty"`
 	InvoiceID string             `json:"invoice_id,omitempty"`
 	Error     string             `json:"error,omitempty"`
 }
@@ -286,7 +290,7 @@ func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
 		dto := productDTO{Product: normalizeProductForAPI(product), Watched: watched[key], Hidden: hidden[key]}
 		if state, ok := orders[key]; ok && !state.Last.CreatedAt.Before(markSince) {
 			last := state.Last
-			dto.LastOrder = &orderSummary{Status: last.Status, CreatedAt: last.CreatedAt, PayURL: last.Result.PayURL, InvoiceID: last.Result.InvoiceID, Error: last.Error}
+			dto.LastOrder = &orderSummary{OrderID: last.ID, SiteID: last.SiteID, Status: last.Status, CreatedAt: last.CreatedAt, PayURL: last.Result.PayURL, PayQRs: last.Result.PayQRs, InvoiceID: last.Result.InvoiceID, Error: last.Error}
 		}
 		if state, ok := orders[key]; ok && !state.LastPlacedAt.Before(markSince) {
 			dto.LastPlacedAt = &state.LastPlacedAt
@@ -603,6 +607,55 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, order)
+}
+
+// handleRefreshOrderPayQR 按需刷新或切换支付方式重新提取订单支付二维码。
+func (s *Server) handleRefreshOrderPayQR(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Gateway string `json:"gateway"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if !decode(w, r, &body) {
+			return
+		}
+	}
+	order, err := s.engine.RefreshOrderPayQRs(r.Context(), r.PathValue("id"), body.Gateway)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, order)
+}
+
+// handleOrderPayQRPNG 输出订单第 index 张支付二维码的本地生成 PNG 图片（便于下载或移动端长按保存）。
+func (s *Server) handleOrderPayQRPNG(w http.ResponseWriter, r *http.Request) {
+	order, err := s.store.GetOrder(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	qrs := order.Result.PayQRs
+	if len(qrs) == 0 && order.Result.PayURL != "" {
+		baseURL := ""
+		if site, siteErr := s.store.GetSite(r.Context(), order.SiteID); siteErr == nil {
+			baseURL = site.BaseURL
+		}
+		qrs = payqr.FallbackFromPayURL(order.Result.PayURL, baseURL, order.Spec.Gateway)
+	}
+	idx := queryInt(r, "index", 0)
+	if idx < 0 || idx >= len(qrs) {
+		writeError(w, http.StatusNotFound, "pay qr not found")
+		return
+	}
+	png, err := payqr.EncodePNG(qrs[idx].Content, queryInt(r, "size", payqr.DefaultPNGSize))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(png)
 }
 
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {

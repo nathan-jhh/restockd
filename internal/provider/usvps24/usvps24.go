@@ -46,7 +46,7 @@ func meta() provider.Meta {
 		Kind:        Kind,
 		Name:        "usvps24",
 		Description: "usvps24.com（Inertia 计费系统）：公开库存接口 /api/v1/stock 监控，登录会话 + Turnstile 锁单",
-		Caps:        provider.Capabilities{Catalog: true, Coupon: true, Order: true, SessionCheck: true, Login: true, Cancel: true},
+		Caps:        provider.Capabilities{Catalog: true, Coupon: true, Order: true, SessionCheck: true, Login: true, Cancel: true, PayQR: true},
 		// 接口每 60 秒更新且要求间隔 ≥60 秒；调度有 ±10% 抖动，取 70 秒保证下限。
 		MinInterval:     70 * time.Second,
 		DefaultInterval: 70 * time.Second,
@@ -805,6 +805,7 @@ func (p *Provider) PlaceOrder(ctx context.Context, env provider.Env, spec domain
 			codes = append(codes, code)
 			timings.Lap("image_code")
 		}
+		submittedAt := time.Now().UTC()
 		resp, err := p.postJSON(ctx, env, "/cart/checkout", payload, version)
 		if err != nil {
 			logOf(env).Warn("usvps24 checkout request failed", "product", spec.ProductID, "attempt", attempt, "err", err)
@@ -812,6 +813,11 @@ func (p *Provider) PlaceOrder(ctx context.Context, env provider.Env, spec domain
 		}
 		timings.Lap("submit")
 		result, err = parseCheckoutResult(resp, p.baseURL, quote)
+		if err == nil && result.InvoiceID == "" {
+			if foundID := p.lookupRecentInvoiceID(ctx, env, quote.Total, submittedAt); foundID != "" {
+				result.InvoiceID = foundID
+			}
+		}
 		logOf(env).Info("usvps24 checkout",
 			"product", spec.ProductID,
 			"cycle", spec.Cycle,
