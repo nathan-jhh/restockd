@@ -470,3 +470,29 @@ func TestUSVPS24ResolvePayQRsWechatAllChannelsDeadAndProbeUpgrade(t *testing.T) 
 		t.Fatalf("expected probe to upgrade 302 weixin://, got res=%+v err=%v", upRes, err)
 	}
 }
+
+func TestLookupRecentInvoiceIDRefusesAmbiguousMatch(t *testing.T) {
+	ids := []int64{1001}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		var items []map[string]any
+		for _, id := range ids {
+			items = append(items, map[string]any{"id": id, "status": "unpaid", "total_cents": 7000, "currency": "CNY", "created_at": time.Now().UTC().Format(time.RFC3339)})
+		}
+		props, _ := json.Marshal(map[string]any{"invoices": items})
+		_, _ = w.Write([]byte(inertiaHTML(pageData{Component: "Invoices/Index", URL: "/invoices", Version: "v1", Props: props})))
+	}))
+	defer site.Close()
+	inst, _ := New(domain.Site{ID: "usvps24", Kind: Kind, BaseURL: site.URL})
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, nil, "test-ua")
+	lookup := func() string {
+		return inst.(*Provider).lookupRecentInvoiceID(context.Background(), provider.Env{Client: client, Session: sess}, domain.Money{Cents: 7000, Currency: "CNY"}, time.Now())
+	}
+	if got := lookup(); got != "1001" {
+		t.Fatalf("single match: got %q", got)
+	}
+	ids = append(ids, 1002)
+	if got := lookup(); got != "" {
+		t.Fatalf("two unpaid invoices with the same total must not be guessed, got %q", got)
+	}
+}

@@ -250,21 +250,8 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 	initCancel()
 	e.bus.Publish("order", *order)
 
-	// 锁单已安全落盘并广播；尽力展开收银台提取原生支付宝/微信二维码，失败自动保留兜底码。
-	// 后续写库与记事件均使用全新存储上下文，不受提码网络耗时影响。
-	cancelledDuringEnrich := false
-	if order.Status == domain.OrderPlaced {
-		var updated bool
-		updated, cancelledDuringEnrich = e.enrichOrderPayQRs(context.WithoutCancel(e.rootCtx), site, order)
-		if updated && !cancelledDuringEnrich {
-			saveCtx, saveCancel := newStoreCtx()
-			if saveErr := e.store.SaveOrder(saveCtx, *order); saveErr != nil {
-				e.log.Warn("save order pay qr", "err", saveErr)
-			}
-			saveCancel()
-			e.bus.Publish("order", *order)
-		}
-	}
+	// 订单已落库并广播，再尽力从收银台提取支付宝 / 微信二维码；失败保留兜底码，不影响锁单结果。
+	cancelledDuringEnrich := e.enrichOrderPayQRs(e.rootCtx, site, order)
 	e.log.Info("order finished",
 		"order", order.ID,
 		"site", site.ID,

@@ -260,6 +260,29 @@ func TestOrderEnrichPayQRAndNotifyPNG(t *testing.T) {
 	if stored.Status != domain.OrderCancelled || stored.CancelledAt.IsZero() {
 		t.Fatalf("late enrichOrderPayQRs must not resurrect cancelled order: %+v (returned=%+v)", stored, placed3)
 	}
+
+	// 5. 提码期间取消、且提码本身失败：同样保持已取消，也不推送付款通知
+	for len(capNotif.ch) > 0 {
+		<-capNotif.ch
+	}
+	qrFakeState.mu.Lock()
+	qrFakeState.err = errors.New("cashier timeout")
+	qrFakeState.onResolve = func() {
+		list, _ := st.ListOrders(ctx, 1)
+		if _, err := eng.CancelOrder(ctx, list[0].ID); err != nil {
+			t.Errorf("cancel during resolve: %v", err)
+		}
+	}
+	qrFakeState.mu.Unlock()
+	placed4, err := eng.OrderWatch(ctx, watch.ID, false, true)
+	if err != nil || placed4.Status != domain.OrderCancelled {
+		t.Fatalf("order cancelled during a failed resolve must stay cancelled: %v %s", err, placed4.Status)
+	}
+	select {
+	case msg := <-capNotif.ch:
+		t.Fatalf("cancelled order must not push a payment notice: %+v", msg.Title)
+	case <-time.After(200 * time.Millisecond):
+	}
 	qrFakeState.mu.Lock()
 	qrFakeState.onResolve = nil
 	qrFakeState.mu.Unlock()

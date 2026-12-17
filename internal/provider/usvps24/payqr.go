@@ -60,7 +60,7 @@ func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, 
 		return ""
 	}
 	items := decodeInvoiceList(rawProps.Invoices)
-	var bestID int64
+	var foundID int64
 	// 无明确下单时间时默认只查最近 24 小时内的未付账单，避免误配历史陈年账单
 	cutoff := since.Add(-3 * time.Minute)
 	if since.IsZero() {
@@ -81,14 +81,18 @@ func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, 
 				continue
 			}
 		}
-		if item.ID > bestID {
-			bestID = item.ID
+		if item.ID <= 0 || item.ID == foundID {
+			continue
 		}
+		if foundID != 0 {
+			return "" // 同金额的未付账单不止一张，分不清是哪张：宁可不填，以免之后付错或取消错账单
+		}
+		foundID = item.ID
 	}
-	if bestID <= 0 {
+	if foundID == 0 {
 		return ""
 	}
-	return strconv.FormatInt(bestID, 10)
+	return strconv.FormatInt(foundID, 10)
 }
 
 func parseInvoiceTime(raw string) (time.Time, bool) {

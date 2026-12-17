@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -84,10 +83,19 @@ func EncodePNG(content string, size int) ([]byte, error) {
 
 // SanitizeContent 清洗并校验二维码内容：只接受合法的支付/网页协议且不含控制字符（仅做一次 HTML 反转义）。
 func SanitizeContent(raw string) (string, bool) {
+	s, ok := cleanPayURL(raw)
+	if !ok || len(s) > maxContentBytes {
+		return "", false
+	}
+	return s, true
+}
+
+// cleanPayURL 清洗并校验协议，不限长度（付款链接可能超出二维码容量，但仍可点击打开）。
+func cleanPayURL(raw string) (string, bool) {
 	s := unescapeJSString(raw)
-	s = strings.TrimSpace(html.UnescapeString(s))
+	s = strings.TrimSpace(unescapeEntities(s))
 	s = strings.TrimRight(s, `"'\\);,>}]`)
-	if s == "" || len(s) > maxContentBytes {
+	if s == "" {
 		return "", false
 	}
 	for _, r := range s {
@@ -114,7 +122,7 @@ func SanitizeContent(raw string) (string, bool) {
 
 // SanitizeHTTPURL 仅放行 http / https 网页链接（防 javascript: 等 Stored XSS）。
 func SanitizeHTTPURL(raw string) string {
-	cleaned, ok := SanitizeContent(raw)
+	cleaned, ok := cleanPayURL(raw)
 	if !ok {
 		return ""
 	}
@@ -237,10 +245,10 @@ func ExtractInterstitialRedirect(body []byte) string {
 	}
 	text := unescapeJSString(string(body))
 	if m := jsLocationJumpPattern.FindStringSubmatch(text); m != nil {
-		return SanitizeHTTPURL(html.UnescapeString(m[1]))
+		return SanitizeHTTPURL(unescapeEntities(m[1]))
 	}
 	if m := metaRefreshURLPattern.FindStringSubmatch(string(body)); m != nil {
-		return SanitizeHTTPURL(html.UnescapeString(m[1]))
+		return SanitizeHTTPURL(unescapeEntities(m[1]))
 	}
 	return ""
 }
@@ -265,13 +273,13 @@ func ExtractCashierNextURL(body []byte, pageURL, baseURL string) string {
 				continue
 			}
 			if m := jsLocationHrefPattern.FindStringSubmatch(block); m != nil {
-				if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+				if next := SanitizeHTTPURL(unescapeEntities(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
 					return next
 				}
 			}
 			if strings.Contains(strings.ToLower(block), "location.href") {
 				if m := jsQRVarURLPattern.FindStringSubmatch(block); m != nil {
-					if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+					if next := SanitizeHTTPURL(unescapeEntities(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
 						return next
 					}
 				}
@@ -283,7 +291,7 @@ func ExtractCashierNextURL(body []byte, pageURL, baseURL string) string {
 	lowerText := strings.ToLower(text)
 	if strings.Contains(lowerText, "getqrcode(") || strings.Contains(lowerText, ".qrcode(") {
 		for _, m := range jsQRVarURLPattern.FindAllStringSubmatch(text, 6) {
-			if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+			if next := SanitizeHTTPURL(unescapeEntities(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
 				return next
 			}
 		}
@@ -316,7 +324,7 @@ func extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway stri
 
 	// 1. <img src="/wxcode.images?wxurl=http%3A%2F%2F..."> 解码真实二维码内容
 	for _, m := range imgQRParamPattern.FindAllStringSubmatch(rawHTML, 4) {
-		rawSrc := html.UnescapeString(strings.TrimSpace(m[1]))
+		rawSrc := unescapeEntities(strings.TrimSpace(m[1]))
 		parsed, err := url.Parse(rawSrc)
 		if err != nil {
 			continue
@@ -340,7 +348,7 @@ func extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway stri
 	// 2. var scanUrl = 'https://.../pay/id/....html?go=1'
 	if len(out) == 0 {
 		for _, m := range jsScanURLPattern.FindAllStringSubmatch(jsText, 4) {
-			candidate := html.UnescapeString(strings.TrimSpace(m[1]))
+			candidate := unescapeEntities(strings.TrimSpace(m[1]))
 			if qr, ok := buildDirectCashierQR(candidate, rawHTML, baseURL, gateway, now, expires); ok {
 				out = append(out, qr)
 				break
@@ -428,7 +436,7 @@ func parseRemainingExpiry(jsText string, now time.Time) time.Time {
 func ExtractFromResponse(pageURL string, body []byte, baseURL, gateway string) []domain.PayQR {
 	now := time.Now().UTC()
 	var out []domain.PayQR
-	// 仅做 JS 字符串反转义（不提前做 html.UnescapeString，防止属性里的 &quot; 破坏引号边界和双重解码）
+	// 仅做 JS 字符串反转义（不提前反转义 HTML 实体，防止属性里的 &quot; 破坏引号边界和双重解码）
 	jsText := unescapeJSString(string(body))
 
 	// 1. 直接扫描原生支付宝 / 微信扫码串
@@ -600,6 +608,12 @@ func hasNativeForGateway(qrs []domain.PayQR, gateway string) bool {
 	}
 	return false
 }
+
+// entityReplacer 只还原 URL 里会出现的、带分号的实体。不能用 html.UnescapeString：它还认不带分号的旧式实体，
+// 会把 &notify_url= 变成 ¬ify_url=、&timestamp= 变成 ×tamp=，弄坏付款链接。
+var entityReplacer = strings.NewReplacer("&amp;", "&", "&#38;", "&", "&#038;", "&", "&#x26;", "&", "&quot;", `"`, "&#34;", `"`, "&#39;", "'", "&#039;", "'")
+
+func unescapeEntities(s string) string { return entityReplacer.Replace(s) }
 
 func unescapeJSString(s string) string {
 	s = strings.ReplaceAll(s, `\/`, `/`)
