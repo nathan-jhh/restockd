@@ -48,6 +48,11 @@ var (
 	// 轻量中转页的 JS / meta 跳转链接
 	jsLocationJumpPattern = regexp.MustCompile(`(?i)window\.location\.(?:replace|assign)\(\s*["'](https?://[^"'\\]{10,1000})["']\s*\)`)
 	metaRefreshURLPattern = regexp.MustCompile(`(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*['"]?(https?://[^"'\s>]{10,1000})`)
+	// 第三方聚合收银台 JS 出码 / onload 跳转链接（如 var url = "https://.../wxpay_pc.php?..." + getQrcode(url) / function pay(){ var _url = "..."; location.href=_url; }）
+	jsQRVarURLPattern     = regexp.MustCompile(`(?i)\b(?:var|let|const)\s+(?:_?url|pay_?url)\s*=\s*["'](https?://[^"'\\]{10,1000})["']`)
+	jsLocationHrefPattern = regexp.MustCompile(`(?i)(?:window\.)?location\.href\s*=\s*["'](https?://[^"'\\]{10,1000})["']`)
+	bodyOnloadPayPattern  = regexp.MustCompile(`(?i)<body[^>]+onload\s*=\s*["']\s*pay\(\)\s*;?\s*["']`)
+	jsPayFuncBlockPattern = regexp.MustCompile(`(?is)function\s+pay\s*\(\s*\)\s*\{([^}]+)\}`)
 )
 
 // EncodePNG 在本地内存将内容编码为 PNG 二维码字节（带标准白边）。
@@ -238,6 +243,68 @@ func ExtractInterstitialRedirect(body []byte) string {
 		return SanitizeHTTPURL(html.UnescapeString(m[1]))
 	}
 	return ""
+}
+
+// ExtractCashierNextURL 在已跨域离开商家站的第三方聚合收银台页面中，提取下一跳出码/跳转 URL
+// （如短中转页的 location.replace、或聚合收银台的 onload="pay()" / getQrcode(url) 指向真实出码页）。
+func ExtractCashierNextURL(body []byte, pageURL, baseURL string) string {
+	if jump := ExtractInterstitialRedirect(body); jump != "" && isValidCashierNextURL(jump, pageURL, baseURL) {
+		return jump
+	}
+	if len(body) == 0 || len(body) > 65536 || pageURL == "" || SameOrigin(pageURL, baseURL) {
+		return ""
+	}
+	raw := string(body)
+	text := unescapeJSString(raw)
+
+	// 1. <body onload="pay()"> 配合 function pay() { var _url = "https://..."; location.href = _url; }
+	if bodyOnloadPayPattern.MatchString(raw) {
+		for _, fn := range jsPayFuncBlockPattern.FindAllStringSubmatch(text, 4) {
+			block := fn[1]
+			if len(block) > 2048 {
+				continue
+			}
+			if m := jsLocationHrefPattern.FindStringSubmatch(block); m != nil {
+				if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+					return next
+				}
+			}
+			if strings.Contains(strings.ToLower(block), "location.href") {
+				if m := jsQRVarURLPattern.FindStringSubmatch(block); m != nil {
+					if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+						return next
+					}
+				}
+			}
+		}
+	}
+
+	// 2. 聚合收银台页用 var url = "https://..."; getQrcode(url) / .qrcode({ text: ... }) 指向下一级出码页
+	lowerText := strings.ToLower(text)
+	if strings.Contains(lowerText, "getqrcode(") || strings.Contains(lowerText, ".qrcode(") {
+		for _, m := range jsQRVarURLPattern.FindAllStringSubmatch(text, 6) {
+			if next := SanitizeHTTPURL(html.UnescapeString(m[1])); isValidCashierNextURL(next, pageURL, baseURL) {
+				return next
+			}
+		}
+	}
+	return ""
+}
+
+func isValidCashierNextURL(candidate, pageURL, baseURL string) bool {
+	if candidate == "" || candidate == pageURL {
+		return false
+	}
+	if baseURL != "" && SameOrigin(candidate, baseURL) {
+		return false
+	}
+	lower := strings.ToLower(candidate)
+	for _, ext := range []string{".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2"} {
+		if strings.HasSuffix(lower, ext) || strings.Contains(lower, ext+"?") {
+			return false
+		}
+	}
+	return true
 }
 
 func extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway string, now time.Time) []domain.PayQR {
@@ -692,6 +759,9 @@ func buildExternalCashier(pageURL, baseURL, gateway string, now time.Time) (doma
 	}
 	if hostMatchesDomain(host, "alipay.com") || hostMatchesDomain(host, "alipayplus.com") {
 		qr.DeepLink = AlipayDeepLink(cleaned)
+	}
+	if hostMatchesDomain(host, "alipayplus.com") || hostMatchesDomain(host, "antom.com") {
+		qr.ExpiresAt = now.Add(14 * time.Minute)
 	}
 	return qr, true
 }

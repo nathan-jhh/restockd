@@ -63,22 +63,26 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 	activePage := loaded
 	activeGW := currentGW
 
-	for _, target := range targets {
+	for i, target := range targets {
 		pageForGW := activePage
 		if target != "" && !strings.EqualFold(target, activeGW) {
 			if gwForm == nil {
-				// 切换后的页面若不再提供网关下拉框，不再错把旧页当下一个网关提取
-				break
+				// 仅在已经处理过前一个网关（或账单页原本明确为其他网关）且无法切换时才中止，
+				// 避免单网关站点无下拉框（activeGW==""）时直接跳过当前页提取。
+				if i > 0 || activeGW != "" {
+					break
+				}
+			} else {
+				switched, switchErr := switchInvoiceGateway(ctx, env, baseURL, activePage, gwForm, target)
+				if switchErr != nil {
+					env.Logger().Warn("whmcs switch invoice gateway failed", "invoice", invoiceID, "gateway", target, "err", switchErr)
+					continue
+				}
+				pageForGW = switched
+				activePage = switched
+				activeGW = target
+				gwForm, _, _ = findGatewaySwitchForm(switched.doc)
 			}
-			switched, switchErr := switchInvoiceGateway(ctx, env, baseURL, activePage, gwForm, target)
-			if switchErr != nil {
-				env.Logger().Warn("whmcs switch invoice gateway failed", "invoice", invoiceID, "gateway", target, "err", switchErr)
-				continue
-			}
-			pageForGW = switched
-			activePage = switched
-			activeGW = target
-			gwForm, _, _ = findGatewaySwitchForm(switched.doc)
 		}
 		qrs, qErr := extractFromInvoicePage(ctx, env, baseURL, pageForGW, target)
 		if errors.Is(qErr, provider.ErrSessionExpired) {
@@ -394,7 +398,7 @@ func findPaymentActionLink(scope *goquery.Selection, pageURL, baseURL string, st
 	return found
 }
 
-const maxCashierHops = 3
+const maxCashierHops = 5
 
 func followPaymentForm(ctx context.Context, env provider.Env, baseURL, pageURL string, form *goquery.Selection, gateway string, depth int) ([]domain.PayQR, error) {
 	if depth >= maxCashierHops {
@@ -519,8 +523,19 @@ func executeCashierRequest(ctx context.Context, env provider.Env, baseURL string
 		if hasNativeQR(qrs) {
 			return qrs, nil
 		}
-		// 中间网关页返回自动提交的纯 hidden 跳转表单：再安全跟进 1 步
+		// 跨域中转页：跟进自动提交表单或 JS 二次出码跳转（如聚合收银台穿透至 weixin:// 原生码）
 		if hop+1 < maxCashierHops {
+			if !payqr.SameOrigin(finalURL, baseURL) {
+				if jump := payqr.ExtractCashierNextURL(resp.Body, finalURL, baseURL); jump != "" {
+					nextQRs, nextErr := followPaymentURL(ctx, env, baseURL, jump, gateway, hop+1)
+					if nextErr != nil {
+						return nil, nextErr
+					}
+					if len(nextQRs) > 0 {
+						return nextQRs, nil
+					}
+				}
+			}
 			if doc, parseErr := htmlutil.Parse(resp.Body); parseErr == nil {
 				if nextForm := findAutoSubmitForm(doc, finalURL, resp.Body); nextForm != nil {
 					nextQRs, nextErr := followPaymentForm(ctx, env, baseURL, finalURL, nextForm, gateway, hop+1)

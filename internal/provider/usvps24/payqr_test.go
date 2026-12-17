@@ -7,6 +7,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,7 +182,11 @@ func TestUSVPS24ResolvePayQRsQianjimiaoSameOriginCheckoutAndDualChannels(t *test
 		case "/pay/submit/wx1/":
 			_, _ = w.Write([]byte(`<html><body><script>window.location.replace('` + cashier.URL + `/index/pay.waph5pay/pay/id/TY001.html');</script></body></html>`))
 		case "/index/pay.waph5pay/pay/id/TY001.html":
-			_, _ = w.Write([]byte(`<html><head><title>微信支付</title></head><body><script>var scanUrl = 'https://api.ac974.cn/index/pay.waph5pay/pay/id/TY001.html?go=1'; var remaining = parseInt('820', 10);</script></body></html>`))
+			if strings.Contains(r.Header.Get("User-Agent"), "MicroMessenger") || r.URL.Query().Get("go") == "1" {
+				_, _ = w.Write([]byte(`<html><body>微信 H5 支付正常</body></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<html><head><title>微信支付</title></head><body><script>var scanUrl = '` + cashier.URL + `/index/pay.waph5pay/pay/id/TY001.html?go=1'; var remaining = parseInt('820', 10);</script></body></html>`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -258,7 +263,7 @@ func TestUSVPS24ResolvePayQRsQianjimiaoSameOriginCheckoutAndDualChannels(t *test
 	if res.QRs[0].Kind != domain.PayQRAlipay || !res.QRs[0].Native || res.QRs[0].Content != "http://slb.qianjimiao.cn/redirect.images?t=11&shortCode=202612170001" || res.QRs[0].DeepLink == "" {
 		t.Fatalf("unexpected alipay qr: %+v", res.QRs[0])
 	}
-	if res.QRs[1].Kind != domain.PayQRWechat || !res.QRs[1].Native || res.QRs[1].Content != "https://api.ac974.cn/index/pay.waph5pay/pay/id/TY001.html?go=1" || res.QRs[1].ExpiresAt.IsZero() {
+	if res.QRs[1].Kind != domain.PayQRWechat || !res.QRs[1].Native || res.QRs[1].Content != cashier.URL+"/index/pay.waph5pay/pay/id/TY001.html?go=1" || res.QRs[1].ExpiresAt.IsZero() {
 		t.Fatalf("unexpected wechat qr: %+v", res.QRs[1])
 	}
 	if externalGotCookie {
@@ -279,5 +284,189 @@ func TestUSVPS24ResolvePayQRsQianjimiaoSameOriginCheckoutAndDualChannels(t *test
 	}
 	if len(wxOnly.QRs) != 1 || wxOnly.QRs[0].Kind != domain.PayQRWechat || len(launched) != 1 || launched[0] != "微信支付" {
 		t.Fatalf("unexpected wechat-only result: qrs=%+v launched=%v", wxOnly.QRs, launched)
+	}
+}
+
+func TestUSVPS24ResolvePayQRsWechatDeadChannelRetryAndNativeExtract(t *testing.T) {
+	var externalGotCookie bool
+	var wechatAttempts int
+
+	// 模拟已关闭的上游端口（对应 h5.qingmpay.com -> 127.0.0.1 不可达）
+	deadUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadUpstream.URL + "/sdkServer/prepay?u=123"
+	deadUpstream.Close()
+
+	var cashier *httptest.Server
+	cashier = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			externalGotCookie = true
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/pay/alipay":
+			_, _ = w.Write([]byte(`<html><body><img src="/wxcode.images?wxurl=http%3A%2F%2Fslb.qianjimiao.cn%2Fredirect.images%3Ft%3D11%26shortCode%3D202612170002" /></body></html>`))
+		case "/channel-a/wx.html":
+			// 微信 UA 访问时 302 跳到挂掉的上游通道
+			if strings.Contains(r.Header.Get("User-Agent"), "MicroMessenger") {
+				http.Redirect(w, r, deadURL, http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><head><title>微信支付</title></head><body><script>var scanUrl = '` + cashier.URL + `/channel-a/wx.html'; var remaining = parseInt('820', 10);</script></body></html>`))
+		case "/channel-b/payOrderTwo.do":
+			// 模拟 ssapi.bjxlwl.cn >8KiB 中转页，通过 onload="pay()" + getQrcode(url) 指向 syqtxx.cn
+			pad := strings.Repeat("<!-- pad -->", 900)
+			_, _ = w.Write([]byte(`<html><head><title>微信支付</title></head><body onload="pay()">` + pad + `<script>
+				var url = "` + cashier.URL + `/channel-b/wxpay_pc.php?genkey=JC123";
+				getQrcode(url);
+				function pay() { var _url = "` + cashier.URL + `/channel-b/wxpay_pc.php?genkey=JC123"; location.href=_url; }
+			</script></body></html>`))
+		case "/channel-b/wxpay_pc.php":
+			_, _ = w.Write([]byte(`<html><body><script>var url = "weixin://wxpay/bizpayurl?pr=5QQNaCzLZr39E9cF"; getQrcode(url);</script></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cashier.Close()
+
+	var site *httptest.Server
+	site = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/invoices/14572":
+			props, _ := json.Marshal(map[string]any{
+				"invoice":  map[string]any{"id": 14572, "status": "unpaid", "total_cents": 18800, "currency": "CNY"},
+				"gateways": []string{"qianjimiao.wechat", "qianjimiao.alipay"},
+			})
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(inertiaHTML(pageData{Component: "Invoices/Show", URL: "/invoices/14572", Version: "v1", Props: props})))
+		case r.Method == http.MethodPost && r.URL.Path == "/invoices/14572/pay":
+			w.Header().Set("X-Inertia-Location", site.URL+"/payment/qianjimiao/checkout/14572?auto=alipay")
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodGet && r.URL.Path == "/payment/qianjimiao/checkout/14572":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body>
+				<form method="post" action="` + site.URL + `/payment/qianjimiao/launch/14572" data-qjm-channel="支付宝"><input type="hidden" name="channel" value="支付宝"></form>
+				<form method="post" action="` + site.URL + `/payment/qianjimiao/launch/14572" data-qjm-channel="微信支付"><input type="hidden" name="channel" value="微信支付"></form>
+			</body></html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/payment/qianjimiao/launch/14572":
+			_ = r.ParseForm()
+			if r.FormValue("channel") == "支付宝" {
+				http.Redirect(w, r, cashier.URL+"/pay/alipay", http.StatusFound)
+				return
+			}
+			wechatAttempts++
+			if wechatAttempts == 1 {
+				http.Redirect(w, r, cashier.URL+"/channel-a/wx.html", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, cashier.URL+"/channel-b/payOrderTwo.do", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	inst, _ := New(domain.Site{ID: "usvps24", Kind: Kind, BaseURL: site.URL})
+	p := inst.(*Provider)
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, []*http.Cookie{{Name: "cloud_session", Value: "secret"}}, "test-ua")
+	res, err := p.ResolvePayQRs(context.Background(), provider.Env{Client: client, Session: sess}, provider.PayQRRequest{
+		Result: domain.OrderResult{InvoiceID: "14572"},
+	})
+	if err != nil {
+		t.Fatalf("ResolvePayQRs failed: %v", err)
+	}
+	if wechatAttempts != 2 {
+		t.Fatalf("expected 2 wechat attempts (retry after dead channel A), got %d", wechatAttempts)
+	}
+	if externalGotCookie {
+		t.Fatal("merchant cookie leaked to external cashier")
+	}
+	if len(res.QRs) != 2 {
+		t.Fatalf("expected 2 qrs, got %+v", res.QRs)
+	}
+	if res.QRs[0].Kind != domain.PayQRAlipay || !res.QRs[0].Native {
+		t.Fatalf("expected native alipay qr first, got %+v", res.QRs[0])
+	}
+	if res.QRs[1].Kind != domain.PayQRWechat || !res.QRs[1].Native || res.QRs[1].Content != "weixin://wxpay/bizpayurl?pr=5QQNaCzLZr39E9cF" {
+		t.Fatalf("expected native weixin:// qr after retry, got %+v", res.QRs[1])
+	}
+}
+
+func TestUSVPS24ResolvePayQRsWechatAllChannelsDeadAndProbeUpgrade(t *testing.T) {
+	var allDead bool
+	var cashier *httptest.Server
+	cashier = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/pay/alipay":
+			_, _ = w.Write([]byte(`<html><body><img src="/wxcode.images?wxurl=http%3A%2F%2Fslb.qianjimiao.cn%2Fredirect.images%3Ft%3D11%26shortCode%3D202612170003" /></body></html>`))
+		case "/wx/dead":
+			if strings.Contains(r.Header.Get("User-Agent"), "MicroMessenger") {
+				if allDead {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Location", "weixin://wxpay/bizpayurl?pr=UPGRADED302")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><head><title>微信支付</title></head><body><script>var scanUrl = '` + cashier.URL + `/wx/dead';</script></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cashier.Close()
+
+	var site *httptest.Server
+	site = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/invoices/14573":
+			props, _ := json.Marshal(map[string]any{
+				"invoice":  map[string]any{"id": 14573, "status": "unpaid"},
+				"gateways": []string{"qianjimiao.wechat", "qianjimiao.alipay"},
+			})
+			_, _ = w.Write([]byte(inertiaHTML(pageData{Component: "Invoices/Show", URL: "/invoices/14573", Version: "v1", Props: props})))
+		case r.Method == http.MethodPost && r.URL.Path == "/invoices/14573/pay":
+			w.Header().Set("X-Inertia-Location", site.URL+"/payment/qianjimiao/checkout/14573")
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodGet && r.URL.Path == "/payment/qianjimiao/checkout/14573":
+			_, _ = w.Write([]byte(`<html><body>
+				<form method="post" action="` + site.URL + `/payment/qianjimiao/launch/14573" data-qjm-channel="支付宝"><input type="hidden" name="channel" value="支付宝"></form>
+				<form method="post" action="` + site.URL + `/payment/qianjimiao/launch/14573" data-qjm-channel="微信支付"><input type="hidden" name="channel" value="微信支付"></form>
+			</body></html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/payment/qianjimiao/launch/14573":
+			_ = r.ParseForm()
+			if r.FormValue("channel") == "支付宝" {
+				http.Redirect(w, r, cashier.URL+"/pay/alipay", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, cashier.URL+"/wx/dead", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	inst, _ := New(domain.Site{ID: "usvps24", Kind: Kind, BaseURL: site.URL})
+	p := inst.(*Provider)
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, []*http.Cookie{{Name: "cloud_session", Value: "secret"}}, "test-ua")
+	env := provider.Env{Client: client, Session: sess}
+
+	// 场景 1：微信全部不可达 -> 自动模式保留支付宝不推坏码，显式选微信返回清晰中文报错
+	allDead = true
+	autoRes, err := p.ResolvePayQRs(context.Background(), env, provider.PayQRRequest{Result: domain.OrderResult{InvoiceID: "14573"}})
+	if err != nil || len(autoRes.QRs) != 1 || autoRes.QRs[0].Kind != domain.PayQRAlipay {
+		t.Fatalf("auto mode must keep alipay and drop dead wechat, got res=%+v err=%v", autoRes, err)
+	}
+	if _, err := p.ResolvePayQRs(context.Background(), env, provider.PayQRRequest{Result: domain.OrderResult{InvoiceID: "14573"}, Gateway: "qianjimiao.wechat"}); err == nil || !strings.Contains(err.Error(), "微信支付上游通道暂不可用") {
+		t.Fatalf("explicit wechat must fail with clear error when all dead, got %v", err)
+	}
+
+	// 场景 2：微信 UA 探活返回 302 weixin:// -> 自动升级为原生微信码
+	allDead = false
+	upRes, err := p.ResolvePayQRs(context.Background(), env, provider.PayQRRequest{Result: domain.OrderResult{InvoiceID: "14573"}, Gateway: "qianjimiao.wechat"})
+	if err != nil || len(upRes.QRs) != 1 || upRes.QRs[0].Content != "weixin://wxpay/bizpayurl?pr=UPGRADED302" {
+		t.Fatalf("expected probe to upgrade 302 weixin://, got res=%+v err=%v", upRes, err)
 	}
 }

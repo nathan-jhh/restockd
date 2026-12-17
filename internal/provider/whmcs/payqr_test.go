@@ -178,3 +178,50 @@ func TestResolveInvoicePayQRsRejectsPaidInvoice(t *testing.T) {
 		t.Fatalf("expected paid invoice error, got %v", err)
 	}
 }
+
+func TestResolveInvoicePayQRsFollowsThirdPartyWechatCashierJSJump(t *testing.T) {
+	var cashier *httptest.Server
+	cashier = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/payOrder":
+			pad := strings.Repeat("<!-- pad -->", 900)
+			_, _ = w.Write([]byte(`<html><body onload="pay()">` + pad + `<script>
+				var url = "` + cashier.URL + `/wxpay_pc.php?genkey=WH1";
+				getQrcode(url);
+				function pay() { var _url = "` + cashier.URL + `/wxpay_pc.php?genkey=WH1"; location.href=_url; }
+			</script></body></html>`))
+		case "/wxpay_pc.php":
+			_, _ = w.Write([]byte(`<html><body><script>var url = "weixin://wxpay/bizpayurl?pr=WHMCS_NATIVE_WX";</script></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cashier.Close()
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/modules/gateways/wxpay.php" {
+			http.Redirect(w, r, cashier.URL+"/payOrder", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`<html><body>
+			<div class="invoice-status"><span class="unpaid">Unpaid</span></div>
+			<div class="payment-btn-container"><a href="/modules/gateways/wxpay.php?id=88">Pay WeChat</a></div>
+		</body></html>`))
+	}))
+	defer site.Close()
+
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, nil, "test-ua")
+	res, err := ResolveInvoicePayQRs(context.Background(), provider.Env{Client: client, Session: sess}, site.URL, provider.PayQRRequest{
+		Result:  domain.OrderResult{InvoiceID: "88"},
+		Gateway: "wxpay",
+	}, "")
+	if err != nil {
+		t.Fatalf("ResolveInvoicePayQRs failed: %v", err)
+	}
+	if len(res.QRs) != 1 || res.QRs[0].Kind != domain.PayQRWechat || !res.QRs[0].Native || res.QRs[0].Content != "weixin://wxpay/bizpayurl?pr=WHMCS_NATIVE_WX" {
+		t.Fatalf("expected native weixin:// through JS jump, got %+v", res.QRs)
+	}
+}

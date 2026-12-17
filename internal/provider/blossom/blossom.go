@@ -586,36 +586,44 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 	var qrs []domain.PayQR
 	current := payURL
 	gw := cmp.Or(req.Gateway, defaultGateway)
-	for hop := 0; hop < 3; hop++ {
-		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
-		if valErr != nil {
-			break
-		}
-		extSess, sessErr := fetch.NewSession(safeURL, nil, ua)
-		if sessErr != nil {
-			break
-		}
-		resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
-		if err != nil {
-			break
-		}
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := strings.TrimSpace(resp.Header.Get("Location"))
-			if loc == "" {
+	if isStripeCheckoutURL(payURL) {
+		qrs = payqr.FallbackFromPayURL(payURL, p.baseURL, gw)
+	} else {
+		for hop := 0; hop < 3; hop++ {
+			safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
+			if valErr != nil {
 				break
 			}
-			next := htmlutil.Resolve(safeURL, loc)
-			if direct := payqr.FallbackFromPayURL(next, p.baseURL, gw); len(direct) > 0 && direct[0].Native {
-				qrs = direct
+			extSess, sessErr := fetch.NewSession(safeURL, nil, ua)
+			if sessErr != nil {
 				break
 			}
-			current = next
-			continue
+			resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
+			if err != nil {
+				break
+			}
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				loc := strings.TrimSpace(resp.Header.Get("Location"))
+				if loc == "" {
+					break
+				}
+				next := htmlutil.Resolve(safeURL, loc)
+				if direct := payqr.FallbackFromPayURL(next, p.baseURL, gw); len(direct) > 0 && direct[0].Native {
+					qrs = direct
+					break
+				}
+				if isStripeCheckoutURL(next) {
+					qrs = payqr.FallbackFromPayURL(next, p.baseURL, gw)
+					break
+				}
+				current = next
+				continue
+			}
+			if resp.StatusCode < http.StatusBadRequest {
+				qrs = payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, gw)
+			}
+			break
 		}
-		if resp.StatusCode < http.StatusBadRequest {
-			qrs = payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, gw)
-		}
-		break
 	}
 	if len(qrs) == 0 {
 		qrs = payqr.FallbackFromPayURL(payURL, p.baseURL, gw)
@@ -627,6 +635,11 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 		}
 	}
 	return provider.PayQRResolution{QRs: qrs}, nil
+}
+
+func isStripeCheckoutURL(rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	return strings.HasPrefix(lower, "https://checkout.stripe.com/") || strings.HasPrefix(lower, "http://checkout.stripe.com/")
 }
 
 // ---- transport ----

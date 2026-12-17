@@ -12,7 +12,7 @@ import (
 	"github.com/genguzzz/restockd/internal/provider"
 )
 
-const payQRResolveTimeout = 25 * time.Second
+const payQRResolveTimeout = 35 * time.Second
 
 // orderOpLockKey 订单级互斥锁键：CancelOrder、RefreshOrderPayQRs 与锁单后 enrichOrderPayQRs 写库共用，
 // 防止已取消订单被后台提码复活，或用户手动切换的新二维码被旧提码覆盖。

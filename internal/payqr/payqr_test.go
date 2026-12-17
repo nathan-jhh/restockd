@@ -147,3 +147,33 @@ func TestQianjimiaoParasHexZeroHopDecode(t *testing.T) {
 		t.Fatalf("expected zero-hop alipay qr from paras hex, got %+v", qrs)
 	}
 }
+
+func TestExtractCashierNextURLOnloadAndQrcode(t *testing.T) {
+	pad := strings.Repeat("<!-- pad -->", 900) // > 8 KiB
+	html := `<html><head><title>微信支付</title></head><body onload="pay()">` + pad + `
+<script>
+var url = "https://www.syqtxx.cn/wxpay_pc.php?genkey=JC17950114539845";
+function getQrcode(url){ $("#qrImg").qrcode({text: decodeURIComponent(url)}); }
+getQrcode(url);
+function pay() {
+    var _url = "https://www.syqtxx.cn/wxpay_pc.php?genkey=JC17950114539845";
+    location.href=_url;
+}
+</script></body></html>`
+	next := ExtractCashierNextURL([]byte(html), "http://ssapi.bjxlwl.cn/pay/payOrderTwo.do?order_no=JC1", "https://usvps24.com")
+	if next != "https://www.syqtxx.cn/wxpay_pc.php?genkey=JC17950114539845" {
+		t.Fatalf("expected syqtxx next url, got %q", next)
+	}
+	// 同源商家页面绝不提取跳转
+	if got := ExtractCashierNextURL([]byte(html), "https://usvps24.com/invoices/1", "https://usvps24.com"); got != "" {
+		t.Fatalf("same-origin merchant page must not extract next url, got %q", got)
+	}
+}
+
+func TestAlipayPlusCashierSetsExpiryAndDeepLink(t *testing.T) {
+	u := "https://g.alipayplus.com/page/checkout/mobile/index.html?cashierTransactionId=MOBILE_AC_CASHIER_TEST"
+	qrs := FallbackFromPayURL(u, "https://www.dmit.io", "antom_alipay_cn")
+	if len(qrs) != 1 || qrs[0].Kind != domain.PayQRCashier || qrs[0].DeepLink == "" || qrs[0].ExpiresAt.IsZero() {
+		t.Fatalf("expected alipayplus cashier with deep link and expiry, got %+v", qrs)
+	}
+}

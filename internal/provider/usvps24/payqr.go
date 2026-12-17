@@ -271,7 +271,7 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 	}
 	// 一旦发生跨域跳转，锁定为纯空 Cookie 会话，绝不再复用商家认证会话
 	crossedOrigin := false
-	for hop := 0; hop < 6; hop++ {
+	for hop := 0; hop < 8; hop++ {
 		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
 		if valErr != nil {
 			return nil, nil
@@ -321,12 +321,22 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 			if forms := parseQianjimiaoLaunchForms(resp.Body, safeURL, p.baseURL); len(forms) > 0 {
 				chosen := selectLaunchForms(forms, gateway, wantAllChannels)
 				var combined []domain.PayQR
+				var lastErr error
 				for _, form := range chosen {
-					qrs, launchErr := p.submitLaunchForm(ctx, env, safeURL, form)
+					var (
+						qrs       []domain.PayQR
+						launchErr error
+					)
+					if form.Gateway == "qianjimiao.wechat" {
+						qrs, launchErr = p.submitWechatLaunchWithRetry(ctx, env, safeURL, form)
+					} else {
+						qrs, launchErr = p.submitLaunchForm(ctx, env, safeURL, form)
+					}
 					if launchErr != nil {
 						if launchErr == provider.ErrSessionExpired {
 							return nil, launchErr
 						}
+						lastErr = launchErr
 						continue
 					}
 					combined = append(combined, qrs...)
@@ -334,16 +344,20 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 				if normalized := payqr.Normalize(combined); len(normalized) > 0 {
 					return normalized, nil
 				}
+				// 单渠道显式请求（如手点微信）全通道失败时，直接返回明确原因，不回退坏码或账单页
+				if !wantAllChannels && lastErr != nil {
+					return nil, lastErr
+				}
 			}
 		}
-		// 跨域收银台响应：优先直接提取原生/直码；若为轻量 JS/meta 中转页则继续跟进
+		// 跨域收银台响应：优先直接提取原生/直码；若为聚合收银台 JS/meta 中转页则继续跟进
 		finalURL := cmp.Or(resp.URL, safeURL)
 		if qrs := payqr.ExtractFromResponse(finalURL, resp.Body, p.baseURL, gateway); len(qrs) > 0 {
 			if hasNativeQR(qrs) {
 				return qrs, nil
 			}
 			if !sameOrigin {
-				if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" && jump != safeURL {
+				if jump := payqr.ExtractCashierNextURL(resp.Body, finalURL, p.baseURL); jump != "" && jump != safeURL {
 					current = jump
 					continue
 				}
@@ -351,7 +365,7 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 			return qrs, nil
 		}
 		if !sameOrigin {
-			if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" && jump != safeURL {
+			if jump := payqr.ExtractCashierNextURL(resp.Body, finalURL, p.baseURL); jump != "" && jump != safeURL {
 				current = jump
 				continue
 			}
@@ -393,10 +407,128 @@ func (p *Provider) submitLaunchForm(ctx context.Context, env provider.Env, refer
 	if resp.StatusCode >= http.StatusBadRequest {
 		return nil, nil
 	}
-	if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" {
+	if jump := payqr.ExtractCashierNextURL(resp.Body, cmp.Or(resp.URL, safeAction), p.baseURL); jump != "" {
 		return p.extractCashierURL(ctx, env, jump, form.Gateway, false)
 	}
 	return payqr.ExtractFromResponse(cmp.Or(resp.URL, safeAction), resp.Body, p.baseURL, form.Gateway), nil
+}
+
+const (
+	wechatMobileUA         = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48(0x18003030) NetType/WIFI Language/zh_CN"
+	maxWechatLaunchRetries = 3
+)
+
+// submitWechatLaunchWithRetry 提交钱迹猫微信表单，并校验拿到的微信码是否真实可达：
+// 若上游随机分到已故障的 HTTP 中转通道（如跳转目标 DNS 指向 127.0.0.1 / 不可达 / 5xx），
+// 自动重试重新抽道，优先获取腾讯官方原生 weixin:// 扫码串或可达通道。
+func (p *Provider) submitWechatLaunchWithRetry(ctx context.Context, env provider.Env, referer string, form launchForm) ([]domain.PayQR, error) {
+	var lastReason string
+	for attempt := 1; attempt <= maxWechatLaunchRetries; attempt++ {
+		qrs, err := p.submitLaunchForm(ctx, env, referer, form)
+		if err != nil {
+			if err == provider.ErrSessionExpired {
+				return nil, err
+			}
+			lastReason = err.Error()
+			continue
+		}
+		var usable []domain.PayQR
+		var badReason string
+		for _, qr := range qrs {
+			if isWeixinScheme(qr.Content) {
+				usable = append(usable, qr)
+				continue
+			}
+			if qr.Kind == domain.PayQRWechat || qr.Kind == domain.PayQRCashier {
+				upgraded, ok, reason := p.probeWechatHTTPQR(ctx, env, qr)
+				if ok {
+					usable = append(usable, upgraded)
+				} else if badReason == "" {
+					badReason = reason
+				}
+				continue
+			}
+			usable = append(usable, qr)
+		}
+		if len(usable) > 0 {
+			return usable, nil
+		}
+		lastReason = cmp.Or(badReason, "未提取到可用微信二维码")
+		env.Logger().Warn("usvps24 wechat upstream channel unreachable, retrying launch",
+			"attempt", attempt,
+			"max_attempts", maxWechatLaunchRetries,
+			"reason", lastReason,
+		)
+	}
+	return nil, fmt.Errorf("微信支付上游通道暂不可用（%s），请改用支付宝或稍后重试", cmp.Or(lastReason, "通道不可达"))
+}
+
+// probeWechatHTTPQR 用微信客户端 UA（零 Cookie 隔离）探测第三方 HTTP 微信直码是否真实可达，
+// 并顺带穿透 302 / 响应页直接升级提取腾讯原生 weixin:// 扫码串。
+func (p *Provider) probeWechatHTTPQR(ctx context.Context, env provider.Env, qr domain.PayQR) (domain.PayQR, bool, string) {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	current := qr.Content
+	for hop := 0; hop < 3; hop++ {
+		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
+		if valErr != nil {
+			return domain.PayQR{}, false, fmt.Sprintf("目标地址被拦截（%s）", hostOf(current))
+		}
+		extSess, sessErr := fetch.NewSession(safeURL, nil, wechatMobileUA)
+		if sessErr != nil {
+			return qr, true, ""
+		}
+		resp, err := env.Client.Do(probeCtx, extSess, &fetch.Request{
+			Method:     http.MethodGet,
+			URL:        safeURL,
+			NoRedirect: true,
+		})
+		if err != nil {
+			return domain.PayQR{}, false, fmt.Sprintf("上游通道 %s 不可达", hostOf(safeURL))
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return qr, true, ""
+			}
+			next := resolveAgainst(safeURL, loc)
+			if isWeixinScheme(next) {
+				if native := payqr.FallbackFromPayURL(next, p.baseURL, qr.Gateway); len(native) > 0 {
+					return native[0], true, ""
+				}
+			}
+			if next == safeURL {
+				return qr, true, ""
+			}
+			current = next
+			continue
+		}
+		if resp.StatusCode >= http.StatusBadRequest {
+			return domain.PayQR{}, false, fmt.Sprintf("上游通道 %s 返回 HTTP %d", hostOf(safeURL), resp.StatusCode)
+		}
+		// 200 OK：若页面内藏有腾讯原生 weixin:// 码则直接升级
+		extracted := payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, qr.Gateway)
+		for _, item := range extracted {
+			if isWeixinScheme(item.Content) {
+				return item, true, ""
+			}
+		}
+		return qr, true, ""
+	}
+	return qr, true, ""
+}
+
+func isWeixinScheme(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "weixin://wxpay") || strings.HasPrefix(lower, "weixin://wap/pay")
+}
+
+func hostOf(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return rawURL
 }
 
 func parseQianjimiaoLaunchForms(body []byte, pageURL, baseURL string) []launchForm {
