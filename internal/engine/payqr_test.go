@@ -18,24 +18,27 @@ import (
 type qrFakeProvider struct{}
 
 var qrFakeState struct {
-	mu      sync.Mutex
-	qrs     []domain.PayQR
-	err     error
-	lastReq provider.PayQRRequest
+	mu           sync.Mutex
+	qrs          []domain.PayQR
+	invoiceID    string
+	err          error
+	lastReq      provider.PayQRRequest
+	onResolve    func()
+	placeInvoice string
 }
 
 func init() {
 	provider.Register(provider.Meta{
 		Kind: "fake_qr",
 		Name: "FakeQR",
-		Caps: provider.Capabilities{Catalog: true, Order: true, PayQR: true},
+		Caps: provider.Capabilities{Catalog: true, Order: true, Cancel: true, PayQR: true},
 	}, func(site domain.Site) (provider.Provider, error) {
 		return qrFakeProvider{}, nil
 	})
 }
 
 func (qrFakeProvider) Meta() provider.Meta {
-	return provider.Meta{Kind: "fake_qr", Name: "FakeQR", Caps: provider.Capabilities{Catalog: true, Order: true, PayQR: true}}
+	return provider.Meta{Kind: "fake_qr", Name: "FakeQR", Caps: provider.Capabilities{Catalog: true, Order: true, Cancel: true, PayQR: true}}
 }
 
 func (qrFakeProvider) Catalog(ctx context.Context, env provider.Env) (domain.Catalog, error) {
@@ -47,22 +50,41 @@ func (qrFakeProvider) Quote(ctx context.Context, env provider.Env, spec domain.O
 }
 
 func (qrFakeProvider) PlaceOrder(ctx context.Context, env provider.Env, spec domain.OrderSpec) (domain.OrderResult, error) {
+	qrFakeState.mu.Lock()
+	inv := qrFakeState.placeInvoice
+	qrFakeState.mu.Unlock()
+	if inv == "" {
+		inv = "inv-200"
+	}
 	return domain.OrderResult{
 		OrderID:   "ord-100",
-		InvoiceID: "inv-200",
-		PayURL:    "https://fakeqr.test/viewinvoice.php?id=200",
+		InvoiceID: inv,
+		PayURL:    "https://fakeqr.test/viewinvoice.php?id=" + inv,
 		Total:     domain.Money{Cents: 1190, Currency: "USD"},
 	}, nil
 }
 
-func (qrFakeProvider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
+func (qrFakeProvider) CancelOrder(ctx context.Context, env provider.Env, result domain.OrderResult) error {
+	return nil
+}
+
+func (qrFakeProvider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) (provider.PayQRResolution, error) {
+	qrFakeState.mu.Lock()
+	qrFakeState.lastReq = req
+	hook := qrFakeState.onResolve
+	qrFakeState.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	qrFakeState.mu.Lock()
 	defer qrFakeState.mu.Unlock()
-	qrFakeState.lastReq = req
 	if qrFakeState.err != nil {
-		return nil, qrFakeState.err
+		return provider.PayQRResolution{}, qrFakeState.err
 	}
-	return append([]domain.PayQR(nil), qrFakeState.qrs...), nil
+	return provider.PayQRResolution{
+		QRs:       append([]domain.PayQR(nil), qrFakeState.qrs...),
+		InvoiceID: qrFakeState.invoiceID,
+	}, nil
 }
 
 type qrCaptureNotifier struct {
@@ -115,9 +137,12 @@ func TestOrderEnrichPayQRAndNotifyPNG(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 原生支付宝二维码提取成功 → 落库并带 PNG 推送通知
+	// 1. 原生支付宝二维码提取成功 + 自动回写缺失的 InvoiceID → 落库并带 PNG 推送通知
 	qrFakeState.mu.Lock()
 	qrFakeState.err = nil
+	qrFakeState.onResolve = nil
+	qrFakeState.placeInvoice = ""
+	qrFakeState.invoiceID = "inv-backfill-99"
 	qrFakeState.qrs = []domain.PayQR{{
 		Kind:    domain.PayQRAlipay,
 		Label:   "支付宝扫码",
@@ -145,7 +170,7 @@ func TestOrderEnrichPayQRAndNotifyPNG(t *testing.T) {
 		t.Fatal("timed out waiting for notification")
 	}
 
-	// 2. RefreshOrderPayQRs 按指定微信网关切换刷新
+	// 2. RefreshOrderPayQRs 按指定微信网关切换刷新；空结果时不覆盖已有原生码
 	qrFakeState.mu.Lock()
 	qrFakeState.qrs = []domain.PayQR{{
 		Kind:    domain.PayQRWechat,
@@ -165,9 +190,14 @@ func TestOrderEnrichPayQRAndNotifyPNG(t *testing.T) {
 	}
 	qrFakeState.mu.Lock()
 	lastGW := qrFakeState.lastReq.Gateway
+	qrFakeState.qrs = nil
 	qrFakeState.mu.Unlock()
 	if lastGW != "qianjimiao.wechat" {
 		t.Fatalf("expected gateway qianjimiao.wechat passed to resolver, got %q", lastGW)
+	}
+	kept, err := eng.RefreshOrderPayQRs(ctx, placed.ID, "")
+	if err != nil || len(kept.Result.PayQRs) != 1 || kept.Result.PayQRs[0].Kind != domain.PayQRWechat {
+		t.Fatalf("empty refresh must preserve existing native QR, got %v %+v", err, kept.Result.PayQRs)
 	}
 
 	// 3. 提码失败时绝不影响锁单成功，自动回落 PayURL 兜底二维码并照常通知
@@ -191,4 +221,46 @@ func TestOrderEnrichPayQRAndNotifyPNG(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for fallback notification")
 	}
+
+	// 4. 竞态回归：提码期间订单被 CancelOrder 取消后，enrichOrderPayQRs 绝不复活为 placed
+	resolveEntered := make(chan struct{})
+	releaseResolve := make(chan struct{})
+	qrFakeState.mu.Lock()
+	qrFakeState.err = nil
+	qrFakeState.qrs = []domain.PayQR{{Kind: domain.PayQRAlipay, Label: "支付宝扫码", Content: "https://qr.alipay.com/bax_late", Native: true}}
+	qrFakeState.onResolve = func() {
+		close(resolveEntered)
+		<-releaseResolve
+	}
+	qrFakeState.mu.Unlock()
+
+	var placed3 domain.Order
+	var order3Err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		placed3, order3Err = eng.OrderWatch(ctx, watch.ID, false, true)
+	}()
+
+	<-resolveEntered
+	orders, _ := st.ListOrders(ctx, 10)
+	latestID := orders[0].ID
+	if _, err := eng.CancelOrder(ctx, latestID); err != nil {
+		t.Fatalf("concurrent CancelOrder failed: %v", err)
+	}
+	close(releaseResolve)
+	<-done
+	if order3Err != nil {
+		t.Fatalf("OrderWatch err: %v", order3Err)
+	}
+	stored, err := st.GetOrder(ctx, latestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.OrderCancelled || stored.CancelledAt.IsZero() {
+		t.Fatalf("late enrichOrderPayQRs must not resurrect cancelled order: %+v (returned=%+v)", stored, placed3)
+	}
+	qrFakeState.mu.Lock()
+	qrFakeState.onResolve = nil
+	qrFakeState.mu.Unlock()
 }

@@ -44,7 +44,7 @@ type invoiceShowProps struct {
 	} `json:"flash"`
 }
 
-// lookupRecentInvoiceID 在 /cart/checkout 外跳 Stripe 丢失账单号时，从 /invoices 列表按「未付款 + 金额一致 + 下单时间之后」补齐账单号。
+// lookupRecentInvoiceID 在 /cart/checkout 外跳 Stripe 丢失账单号时，从 /invoices 列表按「未付款 + 金额一致 + 近期创建」补齐账单号。
 func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, total domain.Money, since time.Time) string {
 	page, err := p.getPage(ctx, env, "/invoices")
 	if err != nil || page.Component == "Auth/Login" {
@@ -58,7 +58,11 @@ func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, 
 	}
 	items := decodeInvoiceList(rawProps.Invoices)
 	var bestID int64
+	// 无明确下单时间时默认只查最近 24 小时内的未付账单，避免误配历史陈年账单
 	cutoff := since.Add(-3 * time.Minute)
+	if since.IsZero() {
+		cutoff = time.Now().UTC().Add(-24 * time.Hour)
+	}
 	for _, item := range items {
 		if !strings.EqualFold(item.Status, "unpaid") {
 			continue
@@ -69,8 +73,8 @@ func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, 
 		if total.Currency != "" && item.Currency != "" && !strings.EqualFold(item.Currency, total.Currency) {
 			continue
 		}
-		if !since.IsZero() && item.CreatedAt != "" {
-			if created, parseErr := time.Parse(time.RFC3339, item.CreatedAt); parseErr == nil && created.Before(cutoff) {
+		if item.CreatedAt != "" {
+			if created, ok := parseInvoiceTime(item.CreatedAt); ok && created.Before(cutoff) {
 				continue
 			}
 		}
@@ -82,6 +86,16 @@ func (p *Provider) lookupRecentInvoiceID(ctx context.Context, env provider.Env, 
 		return ""
 	}
 	return strconv.FormatInt(bestID, 10)
+}
+
+func parseInvoiceTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.DateTime, "2006-01-02T15:04:05"} {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func decodeInvoiceList(raw json.RawMessage) []invoiceListItem {
@@ -99,8 +113,8 @@ func decodeInvoiceList(raw json.RawMessage) []invoiceListItem {
 }
 
 // ResolvePayQRs 实现 provider.PayQRResolver：通过 USVPS24 账单页 /invoices/{id} 发起
-// qianjimiao.alipay / qianjimiao.wechat 等扫码收银台请求并提取原生支付二维码。
-func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
+// qianjimiao.alipay / qianjimiao.wechat 等扫码收银台请求并提取原生支付二维码，并回传补齐的 InvoiceID。
+func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) (provider.PayQRResolution, error) {
 	invoiceID := strings.TrimSpace(req.Result.InvoiceID)
 	if invoiceID == "" && req.Result.PayURL != "" {
 		if m := invoiceURLPattern.FindStringSubmatch(req.Result.PayURL); m != nil {
@@ -110,52 +124,72 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 	if invoiceID == "" {
 		invoiceID = p.lookupRecentInvoiceID(ctx, env, req.Result.Total, time.Time{})
 	}
+
+	// 若未指定切换新网关且下单时已拿到非 Stripe 的外部托管收银台 URL（如钱迹猫），直接拉该页提码，避免重复 POST /pay 触发 paymentPending 冲突
+	if strings.TrimSpace(req.Gateway) == "" && isReusableExternalCashier(req.Result.PayURL, p.baseURL) {
+		if qrs, err := p.extractCashierURL(ctx, env, req.Result.PayURL, "qianjimiao"); err == nil && len(qrs) > 0 {
+			return provider.PayQRResolution{QRs: qrs, InvoiceID: invoiceID}, nil
+		}
+	}
+
 	if invoiceID == "" {
-		return payqr.FallbackFromPayURL(req.Result.PayURL, p.baseURL, req.Gateway), nil
+		return provider.PayQRResolution{QRs: payqr.FallbackFromPayURL(req.Result.PayURL, p.baseURL, req.Gateway)}, nil
 	}
 
 	path := "/invoices/" + invoiceID
 	page, err := p.getPage(ctx, env, path)
 	if err != nil {
-		return nil, err
+		return provider.PayQRResolution{}, err
 	}
 	if page.Component == "Auth/Login" {
-		return nil, provider.ErrSessionExpired
+		return provider.PayQRResolution{}, provider.ErrSessionExpired
 	}
 	var props invoiceShowProps
 	if err := json.Unmarshal(page.Props, &props); err != nil {
-		return nil, fmt.Errorf("decode invoice: %w", err)
+		return provider.PayQRResolution{}, fmt.Errorf("decode invoice: %w", err)
 	}
 	if props.Invoice.Status != "" && !strings.EqualFold(props.Invoice.Status, "unpaid") {
-		return nil, fmt.Errorf("账单 %s 状态为 %s，无需支付", invoiceID, props.Invoice.Status)
+		return provider.PayQRResolution{}, fmt.Errorf("账单 %s 状态为 %s，无需支付", invoiceID, props.Invoice.Status)
 	}
 
 	target := pickUSVPS24QRGateway(req.Gateway, props.Gateways)
 	if target == "" {
-		return payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, p.baseURL+path), p.baseURL, req.Gateway), nil
+		return provider.PayQRResolution{
+			QRs:       payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, p.baseURL+path), p.baseURL, req.Gateway),
+			InvoiceID: invoiceID,
+		}, nil
 	}
 
 	resp, err := p.postInvoicePay(ctx, env, path, target, page.Version)
 	if err != nil {
-		return nil, err
+		return provider.PayQRResolution{}, err
 	}
 	if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode != http.StatusConflict {
-		return nil, fmt.Errorf("invoice pay http %d", resp.StatusCode)
+		return provider.PayQRResolution{}, fmt.Errorf("invoice pay http %d", resp.StatusCode)
 	}
 
-	// Inertia 外跳到外部收银台（钱迹猫 / Stripe）
+	// Inertia 外跳到外部收银台（钱迹猫 / Stripe）或会话失效跳转 /login
 	if location := strings.TrimSpace(resp.Header.Get("X-Inertia-Location")); location != "" {
 		resolved := resolveAgainst(p.baseURL, location)
-		return p.extractCashierURL(ctx, env, resolved, target), nil
+		if payqr.SameOrigin(resolved, p.baseURL) && strings.Contains(strings.ToLower(resolved), "/login") {
+			return provider.PayQRResolution{}, provider.ErrSessionExpired
+		}
+		qrs, extErr := p.extractCashierURL(ctx, env, resolved, target)
+		if extErr != nil {
+			return provider.PayQRResolution{}, extErr
+		}
+		return provider.PayQRResolution{QRs: qrs, InvoiceID: invoiceID}, nil
 	}
 
-	// 若直接返回页面或重定向到了外部收银台
 	if qrs := payqr.ExtractFromResponse(resp.URL, resp.Body, p.baseURL, target); len(qrs) > 0 {
-		return qrs, nil
+		return provider.PayQRResolution{QRs: qrs, InvoiceID: invoiceID}, nil
 	}
 
-	// 检查 Inertia 错误提示
+	// 检查 Inertia 错误提示或登录重定向
 	if p2, parseErr := ParsePage(resp.Body); parseErr == nil {
+		if p2.Component == "Auth/Login" {
+			return provider.PayQRResolution{}, provider.ErrSessionExpired
+		}
 		var errProps struct {
 			Errors map[string]any `json:"errors"`
 			Flash  struct {
@@ -164,11 +198,14 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 		}
 		_ = json.Unmarshal(p2.Props, &errProps)
 		if msg := cmp.Or(first(laravelErrors(errProps.Errors)), errProps.Flash.Error); msg != "" {
-			return nil, fmt.Errorf("usvps24 pay (%s): %s", target, msg)
+			return provider.PayQRResolution{}, fmt.Errorf("usvps24 pay (%s): %s", target, msg)
 		}
 	}
 
-	return payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, p.baseURL+path), p.baseURL, target), nil
+	return provider.PayQRResolution{
+		QRs:       payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, p.baseURL+path), p.baseURL, target),
+		InvoiceID: invoiceID,
+	}, nil
 }
 
 func (p *Provider) postInvoicePay(ctx context.Context, env provider.Env, invoicePath, gateway, version string) (*fetch.Response, error) {
@@ -190,10 +227,11 @@ func (p *Provider) postInvoicePay(ctx context.Context, env provider.Env, invoice
 		header.Set("X-XSRF-TOKEN", token)
 	}
 	resp, err := env.Client.Do(ctx, env.Session, &fetch.Request{
-		Method: http.MethodPost,
-		URL:    p.baseURL + invoicePath + "/pay",
-		JSON:   body,
-		Header: header,
+		Method:     http.MethodPost,
+		URL:        p.baseURL + invoicePath + "/pay",
+		JSON:       body,
+		Header:     header,
+		NoRedirect: true,
 	})
 	if err != nil {
 		return nil, err
@@ -204,43 +242,94 @@ func (p *Provider) postInvoicePay(ctx context.Context, env provider.Env, invoice
 	return resp, nil
 }
 
-func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targetURL, gateway string) []domain.PayQR {
+func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targetURL, gateway string) ([]domain.PayQR, error) {
 	if targetURL == "" {
-		return nil
+		return nil, nil
 	}
-	if parsed, err := url.Parse(targetURL); err == nil {
-		h := strings.ToLower(parsed.Hostname())
-		if h == "checkout.stripe.com" || strings.HasSuffix(h, ".stripe.com") {
-			return payqr.FallbackFromPayURL(targetURL, p.baseURL, gateway)
-		}
+	// 直接为原生扫码协议或 qr.alipay.com：无需发起 HTTP 请求
+	if direct := payqr.FallbackFromPayURL(targetURL, p.baseURL, gateway); len(direct) > 0 && direct[0].Native {
+		return direct, nil
 	}
-	// 请求第三方收银台（如钱迹猫）时使用空 Cookie 会话，不向第三方泄露 usvps24 会话
+	if isStripeHost(targetURL) {
+		return payqr.FallbackFromPayURL(targetURL, p.baseURL, gateway), nil
+	}
+	current := targetURL
 	ua := ""
 	if env.Session != nil {
 		ua = env.Session.UserAgent()
 	}
-	extSess, _ := fetch.NewSession(targetURL, nil, ua)
-	resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: targetURL})
-	if err != nil || resp.StatusCode >= http.StatusBadRequest {
-		return payqr.FallbackFromPayURL(targetURL, p.baseURL, gateway)
+	for hop := 0; hop < 3; hop++ {
+		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
+		if valErr != nil {
+			return nil, nil
+		}
+		if payqr.SameOrigin(safeURL, p.baseURL) && strings.Contains(strings.ToLower(safeURL), "/login") {
+			return nil, provider.ErrSessionExpired
+		}
+		extSess, sessErr := fetch.NewSession(safeURL, nil, ua)
+		if sessErr != nil {
+			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+		}
+		resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
+		if err != nil {
+			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				break
+			}
+			next := resolveAgainst(safeURL, loc)
+			if direct := payqr.FallbackFromPayURL(next, p.baseURL, gateway); len(direct) > 0 && direct[0].Native {
+				return direct, nil
+			}
+			if isStripeHost(next) {
+				return payqr.FallbackFromPayURL(next, p.baseURL, gateway), nil
+			}
+			current = next
+			continue
+		}
+		if resp.StatusCode >= http.StatusBadRequest {
+			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+		}
+		if qrs := payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, gateway); len(qrs) > 0 {
+			return qrs, nil
+		}
+		return payqr.FallbackFromPayURL(cmp.Or(resp.URL, safeURL), p.baseURL, gateway), nil
 	}
-	qrs := payqr.ExtractFromResponse(cmp.Or(resp.URL, targetURL), resp.Body, p.baseURL, gateway)
-	if len(qrs) > 0 {
-		return qrs
+	return payqr.FallbackFromPayURL(current, p.baseURL, gateway), nil
+}
+
+func isStripeHost(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
 	}
-	return payqr.FallbackFromPayURL(cmp.Or(resp.URL, targetURL), p.baseURL, gateway)
+	h := strings.ToLower(parsed.Hostname())
+	return h == "checkout.stripe.com" || strings.HasSuffix(h, ".stripe.com")
+}
+
+func isReusableExternalCashier(rawURL, baseURL string) bool {
+	if payqr.SanitizeHTTPURL(rawURL) == "" {
+		return false
+	}
+	if payqr.SameOrigin(rawURL, baseURL) || isStripeHost(rawURL) {
+		return false
+	}
+	return true
 }
 
 // pickUSVPS24QRGateway 选择单个目标支付方式，避免对同一账单连续发起多次 /pay 触发站点 paymentPending 冲突。
 func pickUSVPS24QRGateway(preferred string, offered []string) string {
 	preferred = strings.TrimSpace(preferred)
 	if preferred != "" {
+		lower := strings.ToLower(preferred)
+		// 用户下单若选了默认 stripe 信用卡/未指定扫码渠道，自动模式仍走扫码优先；仅明确指定扫码网关或账单列表中的网关时使用
 		for _, gw := range offered {
 			if strings.EqualFold(gw, preferred) {
 				return gw
 			}
 		}
-		lower := strings.ToLower(preferred)
 		switch {
 		case strings.Contains(lower, "wechat") || strings.Contains(lower, "wx"):
 			if m := firstMatch(offered, "qianjimiao.wechat", "wechat"); m != "" {

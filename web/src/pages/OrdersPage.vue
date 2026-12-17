@@ -11,6 +11,7 @@ import { useSites } from '@/composables/useSites'
 import { formatDateTime, isRecent } from '@/utils/format'
 import { metaOf, orderStatusMeta } from '@/utils/labels'
 import { upsertById } from '@/utils/list'
+import { safeHttpUrl } from '@/utils/url'
 import PageHeader from '@/components/PageHeader.vue'
 import MoneyText from '@/components/MoneyText.vue'
 import CycleLabel from '@/components/CycleLabel.vue'
@@ -29,7 +30,7 @@ const { loading, run } = useAsync(async () => {
 })
 
 const hasPayableQR = (row: Order) =>
-  row.status === 'placed' && Boolean(row.result?.pay_url || row.result?.pay_qrs?.length)
+  row.status === 'placed' && Boolean(safeHttpUrl(row.result?.pay_url) || row.result?.pay_qrs?.length)
 
 const openQR = (row: Order) => {
   qrTarget.value = { order: row }
@@ -96,11 +97,12 @@ const columns = computed<DataTableColumns<Order>>(() => [
           { default: () => '扫码', icon: () => h(NIcon, null, { default: () => h(QrCodeOutline) }) },
         ),
       ]
-      if (row.result?.pay_url) {
+      const safePay = safeHttpUrl(row.result?.pay_url)
+      if (safePay) {
         btns.push(
           h(
             NButton,
-            { tag: 'a', href: row.result.pay_url, target: '_blank', rel: 'noopener noreferrer', size: 'tiny', type: 'primary', secondary: true },
+            { tag: 'a', href: safePay, target: '_blank', rel: 'noopener noreferrer', size: 'tiny', type: 'primary', secondary: true },
             { default: () => '链接', icon: () => h(NIcon, null, { default: () => h(OpenOutline) }) },
           ),
         )
@@ -158,7 +160,7 @@ onMounted(() => {
               <template #icon><n-icon><QrCodeOutline /></n-icon></template>
               扫码付款
             </n-button>
-            <n-button v-if="item.result?.pay_url" tag="a" :href="item.result.pay_url" target="_blank" rel="noopener noreferrer" size="small" secondary>
+            <n-button v-if="safeHttpUrl(item.result?.pay_url)" tag="a" :href="safeHttpUrl(item.result?.pay_url)" target="_blank" rel="noopener noreferrer" size="small" secondary>
               打开链接
             </n-button>
           </n-space>

@@ -214,18 +214,22 @@ func (e *Engine) applyActivePromo(ctx context.Context, site domain.Site, product
 	return site.ActivePromo.Code
 }
 
-// finishOrder 唯一的收尾路径：定状态、保存、广播、记事件与通知。
+// finishOrder 唯一的收尾路径：定状态、保存、广播、提取支付二维码、记事件与通知。
 func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domain.OrderResult, err error, started time.Time) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.rootCtx), 10*time.Second)
-	defer cancel()
+	newStoreCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(e.rootCtx), 10*time.Second)
+	}
+	result.PayURL = payqr.SanitizeHTTPURL(result.PayURL)
+	result.PayQRs = payqr.Normalize(result.PayQRs)
 	order.DurationMs = time.Since(started).Milliseconds()
 	order.Result = result
+	initCtx, initCancel := newStoreCtx()
 	switch {
 	case err != nil:
 		order.Status = domain.OrderFailed
 		order.Error = err.Error()
 		if errors.Is(err, provider.ErrSessionExpired) {
-			e.markAccountStatus(ctx, order.AccountID, domain.AccountExpired, err.Error())
+			e.markAccountStatus(initCtx, order.AccountID, domain.AccountExpired, err.Error())
 		}
 	case order.Spec.DryRun:
 		order.Status = domain.OrderDryRun
@@ -235,21 +239,31 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 			order.Result.PayQRs = payqr.FallbackFromPayURL(order.Result.PayURL, site.BaseURL, order.Spec.Gateway)
 		}
 		if order.WatchID != "" {
-			if touchErr := e.touchWatch(ctx, order.WatchID, true); touchErr != nil {
+			if touchErr := e.touchWatch(initCtx, order.WatchID, true); touchErr != nil {
 				e.log.Warn("update watch", "err", touchErr)
 			}
 		}
 	}
-	if saveErr := e.store.SaveOrder(ctx, *order); saveErr != nil {
+	if saveErr := e.store.SaveOrder(initCtx, *order); saveErr != nil {
 		e.log.Warn("save order", "err", saveErr)
 	}
+	initCancel()
 	e.bus.Publish("order", *order)
+
 	// 锁单已安全落盘并广播；尽力展开收银台提取原生支付宝/微信二维码，失败自动保留兜底码。
-	if order.Status == domain.OrderPlaced && e.enrichOrderPayQRs(context.WithoutCancel(e.rootCtx), site, order) {
-		if saveErr := e.store.SaveOrder(ctx, *order); saveErr != nil {
-			e.log.Warn("save order pay qr", "err", saveErr)
+	// 后续写库与记事件均使用全新存储上下文，不受提码网络耗时影响。
+	cancelledDuringEnrich := false
+	if order.Status == domain.OrderPlaced {
+		var updated bool
+		updated, cancelledDuringEnrich = e.enrichOrderPayQRs(context.WithoutCancel(e.rootCtx), site, order)
+		if updated && !cancelledDuringEnrich {
+			saveCtx, saveCancel := newStoreCtx()
+			if saveErr := e.store.SaveOrder(saveCtx, *order); saveErr != nil {
+				e.log.Warn("save order pay qr", "err", saveErr)
+			}
+			saveCancel()
+			e.bus.Publish("order", *order)
 		}
-		e.bus.Publish("order", *order)
 	}
 	e.log.Info("order finished",
 		"order", order.ID,
@@ -271,8 +285,13 @@ func (e *Engine) finishOrder(site domain.Site, order *domain.Order, result domai
 		"message", order.Result.Message,
 		"err", order.Error,
 	)
+	if cancelledDuringEnrich {
+		return
+	}
+	eventCtx, eventCancel := newStoreCtx()
+	defer eventCancel()
 	event, message := orderNotice(site, *order)
-	e.recordEvent(ctx, event, message)
+	e.recordEvent(eventCtx, event, message)
 }
 
 // retryable 缺货、会话失效、验证取消 / 超时、配置错误、站点限流等不重试（限流时重试只会延长封禁）。

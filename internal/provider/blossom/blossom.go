@@ -534,7 +534,7 @@ func (p *Provider) PlaceOrder(ctx context.Context, env provider.Env, spec domain
 		return domain.OrderResult{Total: quote.Total}, fmt.Errorf("%w: checkout returned no order (provider %s)", provider.ErrOrderRejected, resp.Provider)
 	}
 	return domain.OrderResult{
-		OrderID: resp.OrderID.String(), PayURL: resp.CheckoutURL, Total: quote.Total,
+		OrderID: resp.OrderID.String(), PayURL: payqr.SanitizeHTTPURL(resp.CheckoutURL), Total: quote.Total,
 		Message: timings.Append(fmt.Sprintf("payment page via %s; the site holds the server for 7 minutes", cmp.Or(resp.Provider, payload.Provider))),
 	}, nil
 }
@@ -574,23 +574,51 @@ func (p *Provider) CancelOrder(ctx context.Context, env provider.Env, result dom
 }
 
 // ResolvePayQRs 实现 provider.PayQRResolver：跟进 Blossom 托管支付页提取支付宝二维码或免登收银台直链（保留 7 分钟）。
-func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
-	payURL := strings.TrimSpace(req.Result.PayURL)
+func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) (provider.PayQRResolution, error) {
+	payURL := payqr.SanitizeHTTPURL(req.Result.PayURL)
 	if payURL == "" {
-		return nil, nil
+		return provider.PayQRResolution{}, nil
 	}
 	ua := ""
 	if env.Session != nil {
 		ua = env.Session.UserAgent()
 	}
-	extSess, _ := fetch.NewSession(payURL, nil, ua)
-	resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: payURL})
 	var qrs []domain.PayQR
-	if err == nil && resp.StatusCode < http.StatusBadRequest {
-		qrs = payqr.ExtractFromResponse(cmp.Or(resp.URL, payURL), resp.Body, p.baseURL, cmp.Or(req.Gateway, defaultGateway))
+	current := payURL
+	gw := cmp.Or(req.Gateway, defaultGateway)
+	for hop := 0; hop < 3; hop++ {
+		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
+		if valErr != nil {
+			break
+		}
+		extSess, sessErr := fetch.NewSession(safeURL, nil, ua)
+		if sessErr != nil {
+			break
+		}
+		resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
+		if err != nil {
+			break
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				break
+			}
+			next := htmlutil.Resolve(safeURL, loc)
+			if direct := payqr.FallbackFromPayURL(next, p.baseURL, gw); len(direct) > 0 && direct[0].Native {
+				qrs = direct
+				break
+			}
+			current = next
+			continue
+		}
+		if resp.StatusCode < http.StatusBadRequest {
+			qrs = payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, gw)
+		}
+		break
 	}
 	if len(qrs) == 0 {
-		qrs = payqr.FallbackFromPayURL(payURL, p.baseURL, cmp.Or(req.Gateway, defaultGateway))
+		qrs = payqr.FallbackFromPayURL(payURL, p.baseURL, gw)
 	}
 	exp := time.Now().UTC().Add(7 * time.Minute)
 	for i := range qrs {
@@ -598,7 +626,7 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 			qrs[i].ExpiresAt = exp
 		}
 	}
-	return qrs, nil
+	return provider.PayQRResolution{QRs: qrs}, nil
 }
 
 // ---- transport ----

@@ -1,4 +1,4 @@
-// Package payqr 提供纯本地支付二维码提取、规范化与 PNG 渲染能力。
+// Package payqr 提供纯本地支付二维码提取、规范化、URL 安全校验与 PNG 渲染能力。
 //
 // 所有二维码图片均在本地内存生成，绝不向任何第三方在线二维码服务发送支付链接。
 package payqr
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -28,15 +29,15 @@ const (
 )
 
 var (
-	// 支付宝原生扫码串：https://qr.alipay.com/... 或 alipays://...
-	alipayQRURLPattern   = regexp.MustCompile(`https?://qr\.alipay\.com/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
-	alipaySchemePattern  = regexp.MustCompile(`alipays://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	// 支付宝原生扫码串：剔除引号、括号、逗号、分号、方括号与空白，避免吞并压缩 JS 相邻字符。
+	alipayQRURLPattern  = regexp.MustCompile(`https?://qr\.alipay\.com/[A-Za-z0-9._~:/?#@!$&*+=%-]+`)
+	alipaySchemePattern = regexp.MustCompile(`alipays://[A-Za-z0-9._~:/?#@!$&*+=%-]+`)
 	// 微信支付原生扫码串：weixin://wxpay/... 或 weixin://wap/pay?...
-	wechatSchemePattern  = regexp.MustCompile(`weixin://(?:wxpay|wap/pay)[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
-	// JS 中常见的二维码渲染调用：makeCode("...") / new QRCode(..., "...") / qrcode: "..."
-	jsQRCallPattern      = regexp.MustCompile(`(?i)(?:makeCode|qrcode|qr_code|qrCodeUrl|code_url|codeUrl|paymentUrl|payment_url|pay_url|payUrl)\s*[:=(]\s*["']([^"'\\]{10,1000})["']`)
+	wechatSchemePattern = regexp.MustCompile(`weixin://(?:wxpay|wap/pay)[A-Za-z0-9._~:/?#@!$&*+=%-]+`)
+	// JS 中明确的二维码字段/渲染调用
+	jsQRCallPattern = regexp.MustCompile(`(?i)(?:makeCode|qrcode|qr_code|qrCodeUrl|code_url|codeUrl|qr_url|paymentUrl|payment_url)\s*[:=(]\s*["']([^"'\\]{10,1000})["']`)
 	// HTML data-qr / data-qrcode / data-code-url 属性
-	htmlDataQRPattern    = regexp.MustCompile(`(?i)data-(?:qr|qrcode|code-url|pay-url)\s*=\s*["']([^"']{10,1000})["']`)
+	htmlDataQRPattern = regexp.MustCompile(`(?i)data-(?:qr|qrcode|code-url)\s*=\s*["']([^"']{10,1000})["']`)
 )
 
 // EncodePNG 在本地内存将内容编码为 PNG 二维码字节（带标准白边）。
@@ -66,13 +67,10 @@ func EncodePNG(content string, size int) ([]byte, error) {
 	return png, nil
 }
 
-// SanitizeContent 清洗并校验二维码内容：只接受合法的支付/网页协议且不含控制字符。
+// SanitizeContent 清洗并校验二维码内容：只接受合法的支付/网页协议且不含控制字符（仅做一次 HTML 反转义）。
 func SanitizeContent(raw string) (string, bool) {
-	s := strings.TrimSpace(html.UnescapeString(raw))
-	s = strings.ReplaceAll(s, `\/`, `/`)
-	s = strings.ReplaceAll(s, `\u0026`, `&`)
-	s = strings.ReplaceAll(s, `\u003d`, `=`)
-	s = strings.ReplaceAll(s, `\u003f`, `?`)
+	s := unescapeJSString(raw)
+	s = strings.TrimSpace(html.UnescapeString(s))
 	s = strings.TrimRight(s, `"'\\);,>}]`)
 	if s == "" || len(s) > maxContentBytes {
 		return "", false
@@ -86,8 +84,7 @@ func SanitizeContent(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	scheme := strings.ToLower(parsed.Scheme)
-	switch scheme {
+	switch strings.ToLower(parsed.Scheme) {
 	case "http", "https":
 		if parsed.Host == "" {
 			return "", false
@@ -98,6 +95,102 @@ func SanitizeContent(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// SanitizeHTTPURL 仅放行 http / https 网页链接（防 javascript: 等 Stored XSS）。
+func SanitizeHTTPURL(raw string) string {
+	cleaned, ok := SanitizeContent(raw)
+	if !ok {
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return ""
+	}
+	return cleaned
+}
+
+// SanitizeDeepLink 仅放行 alipays / http / https 深链（防 javascript: 等 Stored XSS）。
+func SanitizeDeepLink(raw string) string {
+	cleaned, ok := SanitizeContent(raw)
+	if !ok {
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "alipays":
+		return cleaned
+	case "http", "https":
+		if parsed.Host != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+// ValidateFetchURL 校验服务端即将抓取的收银台跳转链接，防止 SSRF 探测本机/内网/云元数据服务。
+// 当 baseURL 本身位于本机环回测试地址时放行环回地址以支持本地 httptest。
+func ValidateFetchURL(rawURL, baseURL string) (string, error) {
+	cleaned := SanitizeHTTPURL(rawURL)
+	if cleaned == "" {
+		return "", errors.New("payqr: invalid http(s) target url")
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil || parsed.Hostname() == "" {
+		return "", errors.New("payqr: invalid target host")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	allowLoopback := isLoopbackBase(baseURL)
+	if isBlockedHost(host, allowLoopback) {
+		return "", fmt.Errorf("payqr: blocked private or internal host %q", host)
+	}
+	return cleaned, nil
+}
+
+func isLoopbackBase(baseURL string) bool {
+	if baseURL == "" {
+		return false
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isBlockedHost(host string, allowLoopback bool) bool {
+	if host == "" {
+		return true
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return !allowLoopback
+	}
+	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".lan") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() {
+			return !allowLoopback
+		}
+		if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
 }
 
 // AlipayDeepLink 为支付宝原生二维码构造移动端一键唤起链接。
@@ -115,7 +208,7 @@ func AlipayDeepLink(content string) string {
 		return ""
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if host == "qr.alipay.com" || strings.HasSuffix(host, ".alipay.com") || strings.HasSuffix(host, ".alipayplus.com") {
+	if host == "qr.alipay.com" || hostMatchesDomain(host, "alipay.com") || hostMatchesDomain(host, "alipayplus.com") {
 		return "alipays://platformapi/startapp?saId=10000007&qrcode=" + url.QueryEscape(cleaned)
 	}
 	return ""
@@ -130,20 +223,21 @@ func AlipayDeepLink(content string) string {
 func ExtractFromResponse(pageURL string, body []byte, baseURL, gateway string) []domain.PayQR {
 	now := time.Now().UTC()
 	var out []domain.PayQR
-	text := unescapeBody(body)
+	// 仅做 JS 字符串反转义（不提前做 html.UnescapeString，防止属性里的 &quot; 破坏引号边界和双重解码）
+	jsText := unescapeJSString(string(body))
 
 	// 1. 直接扫描原生支付宝 / 微信扫码串
-	for _, match := range alipayQRURLPattern.FindAllString(text, 8) {
+	for _, match := range alipayQRURLPattern.FindAllString(jsText, 8) {
 		if qr, ok := buildNativeAlipay(match, gateway, now); ok {
 			out = append(out, qr)
 		}
 	}
-	for _, match := range alipaySchemePattern.FindAllString(text, 8) {
+	for _, match := range alipaySchemePattern.FindAllString(jsText, 8) {
 		if qr, ok := buildNativeAlipay(match, gateway, now); ok {
 			out = append(out, qr)
 		}
 	}
-	for _, match := range wechatSchemePattern.FindAllString(text, 8) {
+	for _, match := range wechatSchemePattern.FindAllString(jsText, 8) {
 		if qr, ok := buildNativeWechat(match, gateway, now); ok {
 			out = append(out, qr)
 		}
@@ -158,13 +252,14 @@ func ExtractFromResponse(pageURL string, body []byte, baseURL, gateway string) [
 	}
 
 	// 3. 解析 JS / HTML data-qr 属性里的候选链接
-	for _, m := range jsQRCallPattern.FindAllStringSubmatch(text, 8) {
-		if qr, ok := classifyCandidate(m[1], baseURL, gateway, now); ok {
+	for _, m := range jsQRCallPattern.FindAllStringSubmatch(jsText, 8) {
+		if qr, ok := classifyCandidate(m[1], baseURL, gateway, now, false); ok {
 			out = append(out, qr)
 		}
 	}
-	for _, m := range htmlDataQRPattern.FindAllStringSubmatch(text, 8) {
-		if qr, ok := classifyCandidate(m[1], baseURL, gateway, now); ok {
+	rawHTML := string(body)
+	for _, m := range htmlDataQRPattern.FindAllStringSubmatch(rawHTML, 8) {
+		if qr, ok := classifyCandidate(m[1], baseURL, gateway, now, true); ok {
 			out = append(out, qr)
 		}
 	}
@@ -203,7 +298,7 @@ func FallbackFromPayURL(payURL, baseURL, gateway string) []domain.PayQR {
 	}})
 }
 
-// Normalize 校验、去重、补齐深链并按「支付宝原生 → 微信原生 → 外部收银台 → 账单页」排序。
+// Normalize 校验、清洗 DeepLink、去重并按「支付宝原生 → 微信原生 → 外部收银台 → 账单页」排序。
 func Normalize(qrs []domain.PayQR) []domain.PayQR {
 	if len(qrs) == 0 {
 		return nil
@@ -215,6 +310,9 @@ func Normalize(qrs []domain.PayQR) []domain.PayQR {
 			continue
 		}
 		item.Content = cleaned
+		if item.DeepLink != "" {
+			item.DeepLink = SanitizeDeepLink(item.DeepLink)
+		}
 		if item.Kind == domain.PayQRAlipay && item.DeepLink == "" {
 			item.DeepLink = AlipayDeepLink(cleaned)
 		}
@@ -271,13 +369,12 @@ func hasNative(qrs []domain.PayQR) bool {
 	return false
 }
 
-func unescapeBody(body []byte) string {
-	text := string(body)
-	text = strings.ReplaceAll(text, `\/`, `/`)
-	text = strings.ReplaceAll(text, `\u0026`, `&`)
-	text = strings.ReplaceAll(text, `\u003d`, `=`)
-	text = strings.ReplaceAll(text, `\u003f`, `?`)
-	return html.UnescapeString(text)
+func unescapeJSString(s string) string {
+	s = strings.ReplaceAll(s, `\/`, `/`)
+	s = strings.ReplaceAll(s, `\u0026`, `&`)
+	s = strings.ReplaceAll(s, `\u003d`, `=`)
+	s = strings.ReplaceAll(s, `\u003f`, `?`)
+	return s
 }
 
 func buildNativeAlipay(raw, gateway string, now time.Time) (domain.PayQR, bool) {
@@ -323,32 +420,36 @@ func buildNativeWechat(raw, gateway string, now time.Time) (domain.PayQR, bool) 
 
 func buildNativeFromURL(cleaned, gateway string, now time.Time) (domain.PayQR, bool) {
 	lower := strings.ToLower(cleaned)
-	if strings.HasPrefix(lower, "alipays://") || strings.Contains(lower, "://qr.alipay.com/") {
+	if strings.HasPrefix(lower, "alipays://") {
 		return buildNativeAlipay(cleaned, gateway, now)
 	}
 	if strings.HasPrefix(lower, "weixin://wxpay") || strings.HasPrefix(lower, "weixin://wap/pay") {
 		return buildNativeWechat(cleaned, gateway, now)
 	}
+	if parsed, err := url.Parse(cleaned); err == nil && strings.EqualFold(parsed.Hostname(), "qr.alipay.com") {
+		return buildNativeAlipay(cleaned, gateway, now)
+	}
 	return domain.PayQR{}, false
 }
 
 func buildExternalCashier(pageURL, baseURL, gateway string, now time.Time) (domain.PayQR, bool) {
-	cleaned, ok := SanitizeContent(pageURL)
-	if !ok {
+	cleaned := SanitizeHTTPURL(pageURL)
+	if cleaned == "" {
 		return domain.PayQR{}, false
 	}
 	parsed, err := url.Parse(cleaned)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil {
 		return domain.PayQR{}, false
 	}
-	if sameHost(parsed.Hostname(), baseURL) {
+	if SameOrigin(cleaned, baseURL) {
 		return domain.PayQR{}, false
 	}
 	lowerPath := strings.ToLower(parsed.Path)
 	if strings.Contains(lowerPath, "/login") || strings.Contains(lowerPath, "login.php") {
 		return domain.PayQR{}, false
 	}
-	label, note := describeCashier(parsed.Hostname(), gateway)
+	host := strings.ToLower(parsed.Hostname())
+	label, note := describeCashier(host, gateway)
 	qr := domain.PayQR{
 		Kind:      domain.PayQRCashier,
 		Label:     label,
@@ -358,32 +459,46 @@ func buildExternalCashier(pageURL, baseURL, gateway string, now time.Time) (doma
 		Note:      note,
 		FetchedAt: now,
 	}
-	if strings.Contains(strings.ToLower(parsed.Hostname()), "alipay") {
+	if hostMatchesDomain(host, "alipay.com") || hostMatchesDomain(host, "alipayplus.com") {
 		qr.DeepLink = AlipayDeepLink(cleaned)
 	}
 	return qr, true
 }
 
+func hostMatchesDomain(host, domainName string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	domainName = strings.ToLower(strings.TrimSpace(domainName))
+	return host == domainName || strings.HasSuffix(host, "."+domainName)
+}
+
+func isKnownCashierHost(host string) bool {
+	for _, d := range []string{"stripe.com", "antom.com", "alipay.com", "alipayplus.com", "paypal.com", "cryptomus.com", "motionpay.ca", "motionpay.cn", "wx.tenpay.com"} {
+		if hostMatchesDomain(host, d) {
+			return true
+		}
+	}
+	return false
+}
+
 func describeCashier(host, gateway string) (label, note string) {
-	h := strings.ToLower(host)
 	g := strings.ToLower(gateway)
 	switch {
-	case strings.Contains(h, "stripe.com"):
+	case hostMatchesDomain(host, "stripe.com"):
 		return "Stripe 收银台", "免登录商家后台，手机扫码直接进入 Stripe 支付页"
-	case strings.Contains(h, "antom") || strings.Contains(h, "alipay") || strings.Contains(g, "alipay"):
+	case hostMatchesDomain(host, "antom.com") || hostMatchesDomain(host, "alipay.com") || hostMatchesDomain(host, "alipayplus.com") || strings.Contains(g, "alipay"):
 		return "支付宝收银台", "免登录商家后台，扫码或点链接进入支付宝收银台"
-	case strings.Contains(g, "wechat") || strings.Contains(g, "wxpay") || strings.Contains(g, "weixin"):
+	case hostMatchesDomain(host, "wx.tenpay.com") || strings.Contains(g, "wechat") || strings.Contains(g, "wxpay") || strings.Contains(g, "weixin"):
 		return "微信收银台", "免登录商家后台，扫码或点链接打开微信支付收银台"
-	case strings.Contains(h, "cryptomus") || strings.Contains(g, "crypto"):
+	case hostMatchesDomain(host, "cryptomus.com") || strings.Contains(g, "crypto"):
 		return "加密货币收银台", "免登录商家后台，扫码进入加密货币收银台"
-	case strings.Contains(h, "paypal.com") || strings.Contains(g, "paypal"):
+	case hostMatchesDomain(host, "paypal.com") || strings.Contains(g, "paypal"):
 		return "PayPal 收银台", "免登录商家后台，扫码进入 PayPal 付款页"
 	default:
 		return "第三方收银台", "免登录商家后台，手机扫码直接打开付款页"
 	}
 }
 
-func classifyCandidate(raw, baseURL, gateway string, now time.Time) (domain.PayQR, bool) {
+func classifyCandidate(raw, baseURL, gateway string, now time.Time, allowAnyExternal bool) (domain.PayQR, bool) {
 	cleaned, ok := SanitizeContent(raw)
 	if !ok {
 		return domain.PayQR{}, false
@@ -391,10 +506,15 @@ func classifyCandidate(raw, baseURL, gateway string, now time.Time) (domain.PayQ
 	if qr, ok := buildNativeFromURL(cleaned, gateway, now); ok {
 		return qr, true
 	}
-	// 过滤明显静态资源（JS/CSS/图片/字体）避免误判
 	lower := strings.ToLower(cleaned)
 	for _, ext := range []string{".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2"} {
 		if strings.HasSuffix(lower, ext) || strings.Contains(lower, ext+"?") {
+			return domain.PayQR{}, false
+		}
+	}
+	if !allowAnyExternal {
+		parsed, err := url.Parse(cleaned)
+		if err != nil || !isKnownCashierHost(parsed.Hostname()) {
 			return domain.PayQR{}, false
 		}
 	}
@@ -404,7 +524,7 @@ func classifyCandidate(raw, baseURL, gateway string, now time.Time) (domain.PayQ
 var jsonQRKeys = map[string]bool{
 	"qr_code": true, "qrcode": true, "qrcodeurl": true, "qr_url": true,
 	"code_url": true, "codeurl": true, "paymenturl": true, "payment_url": true,
-	"pay_url": true, "payurl": true, "normalurl": true, "applink": true, "schemeurl": true,
+	"normalurl": true, "applink": true, "schemeurl": true,
 }
 
 func extractFromJSON(value any, baseURL, gateway string, now time.Time) []domain.PayQR {
@@ -412,8 +532,10 @@ func extractFromJSON(value any, baseURL, gateway string, now time.Time) []domain
 	switch typed := value.(type) {
 	case map[string]any:
 		for k, v := range typed {
-			if str, ok := v.(string); ok && jsonQRKeys[strings.ToLower(k)] {
-				if qr, matched := classifyCandidate(str, baseURL, gateway, now); matched {
+			lk := strings.ToLower(k)
+			if str, ok := v.(string); ok && jsonQRKeys[lk] {
+				explicitQR := lk == "qr_code" || lk == "qrcode" || lk == "qrcodeurl" || lk == "qr_url" || lk == "code_url" || lk == "codeurl"
+				if qr, matched := classifyCandidate(str, baseURL, gateway, now, explicitQR); matched {
 					out = append(out, qr)
 				}
 				continue
@@ -428,15 +550,27 @@ func extractFromJSON(value any, baseURL, gateway string, now time.Time) []domain
 	return out
 }
 
-func sameHost(host, baseURL string) bool {
-	if baseURL == "" || host == "" {
+// SameOrigin 判断两个 URL 是否同主机同端口（忽略 www. 前缀，规范化默认 80/443 端口）。
+func SameOrigin(rawURL, baseURL string) bool {
+	u1, err1 := url.Parse(rawURL)
+	u2, err2 := url.Parse(baseURL)
+	if err1 != nil || err2 != nil {
 		return false
 	}
-	base, err := url.Parse(baseURL)
-	if err != nil {
+	h1 := strings.TrimPrefix(strings.ToLower(u1.Hostname()), "www.")
+	h2 := strings.TrimPrefix(strings.ToLower(u2.Hostname()), "www.")
+	if h1 == "" || h1 != h2 {
 		return false
 	}
-	h1 := strings.TrimPrefix(strings.ToLower(host), "www.")
-	h2 := strings.TrimPrefix(strings.ToLower(base.Hostname()), "www.")
-	return h1 != "" && h1 == h2
+	return effectivePort(u1) == effectivePort(u2)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }

@@ -12,6 +12,7 @@ import { useSites } from '@/composables/useSites'
 import { useUpdate } from '@/composables/useUpdate'
 import { hasTime, isRecent } from '@/utils/format'
 import { upsertById } from '@/utils/list'
+import { safeHttpUrl } from '@/utils/url'
 import EventFeed from '@/components/EventFeed.vue'
 import MoneyText from '@/components/MoneyText.vue'
 import PageHeader from '@/components/PageHeader.vue'
@@ -36,7 +37,7 @@ const qrTarget = ref<PayQRTarget | null>(null)
 
 const pendingPayOrders = computed(() =>
   recentOrders.value
-    .filter((o) => o.status === 'placed' && Boolean(o.result?.pay_url || o.result?.pay_qrs?.length) && isRecent(o.created_at, RECENT_ORDER_WINDOW_MS))
+    .filter((o) => o.status === 'placed' && Boolean(safeHttpUrl(o.result?.pay_url) || o.result?.pay_qrs?.length) && isRecent(o.created_at, RECENT_ORDER_WINDOW_MS))
     .slice(0, 3),
 )
 
@@ -168,7 +169,7 @@ onBeforeUnmount(() => {
               <template #icon><n-icon><QrCodeOutline /></n-icon></template>
               扫码付款
             </n-button>
-            <n-button v-if="item.result?.pay_url" tag="a" :href="item.result.pay_url" target="_blank" rel="noopener noreferrer" size="small" secondary>
+            <n-button v-if="safeHttpUrl(item.result?.pay_url)" tag="a" :href="safeHttpUrl(item.result?.pay_url)" target="_blank" rel="noopener noreferrer" size="small" secondary>
               打开链接
             </n-button>
           </n-space>

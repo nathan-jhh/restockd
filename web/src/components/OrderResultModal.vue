@@ -5,6 +5,7 @@ import { NButton, NDescriptions, NDescriptionsItem, NModal, NSpace, NTag, NText 
 import type { Order } from '@/api/types'
 import { useSites } from '@/composables/useSites'
 import { metaOf, orderStatusMeta } from '@/utils/labels'
+import { safeHttpUrl } from '@/utils/url'
 import MoneyText from './MoneyText.vue'
 import CancelOrderButton from './CancelOrderButton.vue'
 import PayQRPanel from './PayQRPanel.vue'
@@ -56,7 +57,7 @@ const siteKind = computed(() => sites.value.find((s) => s.id === props.order?.si
     <template v-if="order?.status === 'placed'" #footer>
       <n-space justify="end">
         <CancelOrderButton :order="order" size="medium" @cancelled="(value: Order) => emit('cancelled', value)" />
-        <n-button v-if="order.result.pay_url" tag="a" type="primary" :href="order.result.pay_url" target="_blank" rel="noopener noreferrer">
+        <n-button v-if="safeHttpUrl(order.result.pay_url)" tag="a" type="primary" :href="safeHttpUrl(order.result.pay_url)" target="_blank" rel="noopener noreferrer">
           去付款
         </n-button>
       </n-space>

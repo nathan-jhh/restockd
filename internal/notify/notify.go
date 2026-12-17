@@ -5,14 +5,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"maps"
 	"mime/multipart"
 	"net"
@@ -24,6 +27,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"github.com/genguzzz/restockd/internal/domain"
 )
@@ -254,15 +258,28 @@ func (t *Telegram) Send(ctx context.Context, message Message) error {
 	if len(photos) == 1 {
 		if err := t.sendPhoto(ctx, base, message, photos[0]); err == nil {
 			return nil
+		} else {
+			slog.Warn("telegram sendPhoto failed, falling back to text", "err", err)
 		}
-		// 发图失败时自动回退纯文本，确保锁单通知不丢失。
-		return t.sendText(ctx, base, message)
+		return t.sendTextFallback(ctx, base, message)
 	}
 	if len(photos) > 1 {
 		if err := t.sendMediaGroup(ctx, base, message, photos); err == nil {
 			return nil
+		} else {
+			slog.Warn("telegram sendMediaGroup failed, falling back to text", "err", err)
 		}
-		return t.sendText(ctx, base, message)
+		return t.sendTextFallback(ctx, base, message)
+	}
+	return t.sendText(ctx, base, message)
+}
+
+func (t *Telegram) sendTextFallback(ctx context.Context, base string, message Message) error {
+	// 发图耗时可能已接近原 ctx 截止时间；若剩余不足 5s 则分配独立 10s 兜底上下文确保文本通知送达。
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 5*time.Second {
+		fbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return t.sendText(fbCtx, base, message)
 	}
 	return t.sendText(ctx, base, message)
 }
@@ -404,32 +421,60 @@ func formatTelegramQRLine(qr QRCode) string {
 }
 
 func formatTelegramCaption(message Message, qr QRCode) string {
-	var parts []string
-	parts = append(parts, "<b>"+html.EscapeString(message.Title)+"</b>")
-	if message.Body != "" {
-		parts = append(parts, html.EscapeString(message.Body))
-	}
-	parts = append(parts, formatTelegramQRLine(qr))
+	titleLine := "<b>" + html.EscapeString(message.Title) + "</b>"
+	qrLine := formatTelegramQRLine(qr)
+	linkLine := ""
 	if isHTTPURL(message.URL) {
-		parts = append(parts, `<a href="`+html.EscapeString(message.URL)+`">打开付款链接</a>`)
+		linkLine = `<a href="` + html.EscapeString(message.URL) + `">打开付款链接</a>`
 	}
-	caption := strings.Join(parts, "\n")
-	// Telegram sendPhoto caption 上限 1024 字符；留余量避免 HTML 截断或 400。
-	if len([]rune(caption)) > 980 {
-		plain := message.Title
-		if message.Body != "" {
-			plain += "\n" + message.Body
+	build := func(body string) string {
+		parts := []string{titleLine}
+		if body != "" {
+			parts = append(parts, html.EscapeString(body))
 		}
-		if qr.Label != "" {
-			plain += "\n" + qr.Label
+		parts = append(parts, qrLine)
+		if linkLine != "" {
+			parts = append(parts, linkLine)
 		}
-		runes := []rune(plain)
-		if len(runes) > 900 {
-			runes = append(runes[:900], '…')
-		}
-		caption = html.EscapeString(string(runes))
+		return strings.Join(parts, "\n")
 	}
-	return caption
+	// Telegram 按 UTF-16 码元计算 caption 文本长度（上限 1024，含转义后的纯文本）。
+	// 先裁剪 Body 以优先保留标题、二维码标签与付款链接，不丢失链接。
+	if utf16VisibleLen(build(message.Body)) <= 980 {
+		return build(message.Body)
+	}
+	trimmedBody := truncateUTF16(message.Body, 500)
+	if utf16VisibleLen(build(trimmedBody)) <= 980 {
+		return build(trimmedBody)
+	}
+	// 极端情况仅保留截断后的纯文本标题与链接
+	shortTitle := html.EscapeString(truncateUTF16(message.Title, 300))
+	if linkLine != "" {
+		return "<b>" + shortTitle + "</b>\n" + linkLine
+	}
+	return "<b>" + shortTitle + "</b>"
+}
+
+func utf16VisibleLen(s string) int {
+	return len(utf16.Encode([]rune(s)))
+}
+
+func truncateUTF16(s string, maxUnits int) string {
+	units := 0
+	var b strings.Builder
+	for _, r := range s {
+		n := 1
+		if r > 0xFFFF {
+			n = 2
+		}
+		if units+n > maxUnits {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		units += n
+	}
+	return b.String()
 }
 
 // telegramPayButtons Telegram InlineKeyboardButton.url 仅支持 http(s)/tg 协议，绝不放入 alipays:// 以免 API 报 400。
@@ -503,7 +548,7 @@ func (f *Feishu) Send(ctx context.Context, message Message) error {
 			},
 		},
 	}
-	if message.URL != "" {
+	if isHTTPURL(message.URL) {
 		elements = append(elements, map[string]any{
 			"tag": "action",
 			"actions": []any{
@@ -666,29 +711,53 @@ func BuildMIME(from string, to []string, message Message) []byte {
 	return buildHTMLWithQRMIME(from, to, message, photos)
 }
 
+func sanitizeHeaderValue(v string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(v))
+}
+
+func normalizeCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
+}
+
+func randomBoundary(prefix string) string {
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	return prefix + "-" + hex.EncodeToString(buf)
+}
+
 func buildPlainMIME(from string, to []string, message Message) []byte {
 	var buf bytes.Buffer
 	body := message.Body
 	if message.URL != "" {
 		body += "\n\n" + message.URL
 	}
-	fmt.Fprintf(&buf, "From: %s\r\n", from)
-	fmt.Fprintf(&buf, "To: %s\r\n", strings.Join(to, ", "))
+	cleanTo := make([]string, 0, len(to))
+	for _, r := range to {
+		cleanTo = append(cleanTo, sanitizeHeaderValue(r))
+	}
+	fmt.Fprintf(&buf, "From: %s\r\n", sanitizeHeaderValue(from))
+	fmt.Fprintf(&buf, "To: %s\r\n", strings.Join(cleanTo, ", "))
 	fmt.Fprintf(&buf, "Subject: =?UTF-8?B?%s?=\r\n", base64.StdEncoding.EncodeToString([]byte(message.Title)))
 	fmt.Fprintf(&buf, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	buf.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
-	buf.WriteString(strings.ReplaceAll(body, "\n", "\r\n"))
+	buf.WriteString(normalizeCRLF(body))
 	buf.WriteString("\r\n")
 	return buf.Bytes()
 }
 
 func buildHTMLWithQRMIME(from string, to []string, message Message, photos []QRCode) []byte {
-	const altBoundary = "restockd-alt-boundary-9f3a2c"
-	const relBoundary = "restockd-rel-boundary-7d8e1b"
+	altBoundary := randomBoundary("restockd-alt")
+	relBoundary := randomBoundary("restockd-rel")
 
+	cleanTo := make([]string, 0, len(to))
+	for _, r := range to {
+		cleanTo = append(cleanTo, sanitizeHeaderValue(r))
+	}
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "From: %s\r\n", from)
-	fmt.Fprintf(&buf, "To: %s\r\n", strings.Join(to, ", "))
+	fmt.Fprintf(&buf, "From: %s\r\n", sanitizeHeaderValue(from))
+	fmt.Fprintf(&buf, "To: %s\r\n", strings.Join(cleanTo, ", "))
 	fmt.Fprintf(&buf, "Subject: =?UTF-8?B?%s?=\r\n", base64.StdEncoding.EncodeToString([]byte(message.Title)))
 	fmt.Fprintf(&buf, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
 	buf.WriteString("MIME-Version: 1.0\r\n")
@@ -701,7 +770,7 @@ func buildHTMLWithQRMIME(from string, to []string, message Message, photos []QRC
 	}
 	fmt.Fprintf(&buf, "--%s\r\n", altBoundary)
 	buf.WriteString("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
-	buf.WriteString(strings.ReplaceAll(plain, "\n", "\r\n"))
+	buf.WriteString(normalizeCRLF(plain))
 	buf.WriteString("\r\n")
 
 	// 2. HTML + CID 内嵌二维码部分
@@ -710,7 +779,7 @@ func buildHTMLWithQRMIME(from string, to []string, message Message, photos []QRC
 
 	fmt.Fprintf(&buf, "--%s\r\n", relBoundary)
 	buf.WriteString("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
-	buf.WriteString(buildEmailHTML(message, photos))
+	buf.WriteString(normalizeCRLF(buildEmailHTML(message, photos)))
 	buf.WriteString("\r\n")
 
 	for i, qr := range photos {

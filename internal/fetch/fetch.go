@@ -231,7 +231,11 @@ func (c *HTTPClient) Do(ctx context.Context, session *Session, req *Request) (*R
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Transport: c.transport, Timeout: c.timeout, Jar: session.Jar()}
+	var jar http.CookieJar
+	if session != nil {
+		jar = session.Jar()
+	}
+	client := &http.Client{Transport: c.transport, Timeout: c.timeout, Jar: jar}
 	if req.NoRedirect {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
@@ -267,7 +271,11 @@ func buildRequest(ctx context.Context, session *Session, req *Request) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("User-Agent", session.UserAgent())
+	ua := DefaultUserAgent
+	if session != nil {
+		ua = session.UserAgent()
+	}
+	httpReq.Header.Set("User-Agent", ua)
 	httpReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	if contentType != "" {
 		httpReq.Header.Set("Content-Type", contentType)

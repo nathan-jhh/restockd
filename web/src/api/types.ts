@@ -231,8 +231,10 @@ export interface PayQR {
 export interface LastOrder {
   order_id?: string
   site_id?: string
+  product_name?: string
   status: OrderStatus
   created_at: string
+  total?: Money
   pay_url?: string
   pay_qrs?: PayQR[]
   invoice_id?: string

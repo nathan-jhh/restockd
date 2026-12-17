@@ -168,8 +168,10 @@ func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Requ
 	if parsed.Status != "ok" {
 		return nil, fmt.Errorf("flaresolverr: %s", parsed.Message)
 	}
-	session.SetUserAgent(parsed.Solution.UserAgent)
-	session.SetCookies(toHTTPCookies(parsed.Solution.Cookies))
+	if session != nil {
+		session.SetUserAgent(parsed.Solution.UserAgent)
+		session.SetCookies(filterCookiesForURL(toHTTPCookies(parsed.Solution.Cookies), req.URL))
+	}
 	header := http.Header{}
 	for key, value := range parsed.Solution.Headers {
 		header.Set(key, value)
@@ -185,11 +187,28 @@ func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Requ
 func toHTTPCookies(cookies []flareCookie) []*http.Cookie {
 	out := make([]*http.Cookie, 0, len(cookies))
 	for _, cookie := range cookies {
-		item := &http.Cookie{Name: cookie.Name, Value: cookie.Value, Path: cookie.Path, HttpOnly: cookie.HTTPOnly, Secure: cookie.Secure}
+		item := &http.Cookie{Name: cookie.Name, Value: cookie.Value, Domain: cookie.Domain, Path: cookie.Path, HttpOnly: cookie.HTTPOnly, Secure: cookie.Secure}
 		if cookie.Expires > 0 {
 			item.Expires = time.Unix(int64(cookie.Expires), 0)
 		}
 		out = append(out, item)
+	}
+	return out
+}
+
+// filterCookiesForURL 只保留属于请求目标域名的 Cookie，防止经 FlareSolverr 跳转到第三方域名时把外部 Cookie 倒灌进商家会话。
+func filterCookiesForURL(cookies []*http.Cookie, rawURL string) []*http.Cookie {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return cookies
+	}
+	targetHost := strings.ToLower(parsed.Hostname())
+	out := make([]*http.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
+		if dom == "" || targetHost == dom || strings.HasSuffix(targetHost, "."+dom) {
+			out = append(out, c)
+		}
 	}
 	return out
 }

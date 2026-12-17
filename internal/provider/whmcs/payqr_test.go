@@ -26,6 +26,11 @@ func TestResolveInvoicePayQRsSwitchToAlipayAndIsolateCookie(t *testing.T) {
 	var switchedTo string
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/modules/gateways/antom_alipay.php" {
+			// 模拟同域网关脚本 302 跨域跳转到第三方收银台
+			http.Redirect(w, r, cashier.URL+"/pay", http.StatusFound)
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/viewinvoice.php" {
 			_ = r.ParseForm()
 			switchedTo = r.FormValue("gateway")
@@ -39,7 +44,7 @@ func TestResolveInvoicePayQRsSwitchToAlipayAndIsolateCookie(t *testing.T) {
 					</select>
 				</form>
 				<div class="payment-btn-container">
-					<form method="post" action="` + cashier.URL + `/pay">
+					<form method="post" action="/modules/gateways/antom_alipay.php">
 						<input type="hidden" name="invoice" value="12909856"/>
 						<button type="submit">Pay Now</button>
 					</form>
@@ -71,14 +76,14 @@ func TestResolveInvoicePayQRsSwitchToAlipayAndIsolateCookie(t *testing.T) {
 
 	client, err := fetch.NewHTTPClient(0, "")
 	if err != nil {
-		t.Fatalf("NewHTTP: %v", err)
+		t.Fatalf("NewHTTPClient: %v", err)
 	}
 	sess, err := fetch.NewSession(site.URL, []*http.Cookie{{Name: "WHMCSUser", Value: "secret-cookie"}}, "test-ua")
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
 	env := provider.Env{Client: client, Session: sess}
-	qrs, err := ResolveInvoicePayQRs(context.Background(), env, site.URL, provider.PayQRRequest{
+	res, err := ResolveInvoicePayQRs(context.Background(), env, site.URL, provider.PayQRRequest{
 		Result: domain.OrderResult{InvoiceID: "12909856", PayURL: site.URL + "/viewinvoice.php?id=12909856"},
 	}, "language=english")
 	if err != nil {
@@ -88,13 +93,65 @@ func TestResolveInvoicePayQRsSwitchToAlipayAndIsolateCookie(t *testing.T) {
 		t.Fatalf("expected switch to antom_alipay_cn, got %q", switchedTo)
 	}
 	if externalGotCookie {
-		t.Fatal("merchant cookie must not be sent to third-party cashier host")
+		t.Fatal("merchant cookie must not leak across same-origin 302 to third-party cashier host")
 	}
-	if len(qrs) != 1 || qrs[0].Kind != domain.PayQRAlipay || !qrs[0].Native || qrs[0].Content != "https://qr.alipay.com/bax0555666777" {
-		t.Fatalf("unexpected qrs: %+v", qrs)
+	if len(res.QRs) != 1 || res.QRs[0].Kind != domain.PayQRAlipay || !res.QRs[0].Native || res.QRs[0].Content != "https://qr.alipay.com/bax0555666777" {
+		t.Fatalf("unexpected qrs: %+v", res.QRs)
 	}
-	if !strings.HasPrefix(qrs[0].DeepLink, "alipays://") {
-		t.Fatalf("expected alipay deep link, got %q", qrs[0].DeepLink)
+	if !strings.HasPrefix(res.QRs[0].DeepLink, "alipays://") {
+		t.Fatalf("expected alipay deep link, got %q", res.QRs[0].DeepLink)
+	}
+}
+
+func TestResolveInvoicePayQRsCaptures302AlipayScheme(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/modules/gateways/alipay.php" {
+			w.Header().Set("Location", "alipays://platformapi/startapp?saId=10000007&qrcode=https%3A%2F%2Fqr.alipay.com%2Fbax302")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body>
+			<header><a href="https://twitter.com/merchant">Twitter</a></header>
+			<div class="invoice-status"><span class="unpaid">Unpaid</span></div>
+			<a href="/modules/gateways/alipay.php?id=99">Pay</a>
+		</body></html>`))
+	}))
+	defer site.Close()
+
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, nil, "test-ua")
+	res, err := ResolveInvoicePayQRs(context.Background(), provider.Env{Client: client, Session: sess}, site.URL, provider.PayQRRequest{
+		Result: domain.OrderResult{InvoiceID: "99"},
+	}, "")
+	if err != nil {
+		t.Fatalf("ResolveInvoicePayQRs failed: %v", err)
+	}
+	if len(res.QRs) != 1 || res.QRs[0].Kind != domain.PayQRAlipay || !res.QRs[0].Native || !strings.HasPrefix(res.QRs[0].Content, "alipays://") {
+		t.Fatalf("expected alipays:// 302 capture, got %+v", res.QRs)
+	}
+}
+
+func TestResolveInvoicePayQRsDoesNotGrabHeaderExternalLinkWithoutContainer(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body>
+			<header><a href="https://twitter.com/merchant">Twitter</a></header>
+			<div class="invoice-status"><span class="unpaid">Unpaid</span></div>
+		</body></html>`))
+	}))
+	defer site.Close()
+
+	client, _ := fetch.NewHTTPClient(0, "")
+	sess, _ := fetch.NewSession(site.URL, nil, "test-ua")
+	res, err := ResolveInvoicePayQRs(context.Background(), provider.Env{Client: client, Session: sess}, site.URL, provider.PayQRRequest{
+		Result: domain.OrderResult{InvoiceID: "100", PayURL: site.URL + "/viewinvoice.php?id=100"},
+	}, "")
+	if err != nil {
+		t.Fatalf("ResolveInvoicePayQRs failed: %v", err)
+	}
+	if len(res.QRs) != 1 || res.QRs[0].Kind != domain.PayQRInvoice || strings.Contains(res.QRs[0].Content, "twitter.com") {
+		t.Fatalf("must fallback to invoice url, not header social link: %+v", res.QRs)
 	}
 }
 
@@ -107,7 +164,7 @@ func TestResolveInvoicePayQRsRejectsPaidInvoice(t *testing.T) {
 
 	client, err := fetch.NewHTTPClient(0, "")
 	if err != nil {
-		t.Fatalf("NewHTTP: %v", err)
+		t.Fatalf("NewHTTPClient: %v", err)
 	}
 	sess, err := fetch.NewSession(site.URL, nil, "test-ua")
 	if err != nil {

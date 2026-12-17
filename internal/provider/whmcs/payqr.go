@@ -20,14 +20,17 @@ import (
 
 var _ provider.PayQRResolver = (*Provider)(nil)
 
+// ErrInvoiceNotUnpaid 账单已支付、已取消或已退款，无需再付款。
+var ErrInvoiceNotUnpaid = errors.New("invoice is not unpaid")
+
 // ResolvePayQRs 实现 provider.PayQRResolver：从 WHMCS 账单页识别或切换到扫码支付方式并提取支付二维码。
-func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
+func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) (provider.PayQRResolution, error) {
 	return ResolveInvoicePayQRs(ctx, env, p.baseURL, req, "")
 }
 
 // ResolveInvoicePayQRs 通用 WHMCS 账单二维码提取器（供 whmcs / vmiss / dmit 共用）。
 // langQuery 可传如 "language=english" 以固定界面语言。
-func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string, req provider.PayQRRequest, langQuery string) ([]domain.PayQR, error) {
+func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string, req provider.PayQRRequest, langQuery string) (provider.PayQRResolution, error) {
 	invoiceID := strings.TrimSpace(req.Result.InvoiceID)
 	if invoiceID == "" && req.Result.PayURL != "" {
 		if m := invoicePattern.FindStringSubmatch(req.Result.PayURL); m != nil {
@@ -35,7 +38,7 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 		}
 	}
 	if invoiceID == "" {
-		return payqr.FallbackFromPayURL(req.Result.PayURL, baseURL, req.Gateway), nil
+		return provider.PayQRResolution{QRs: payqr.FallbackFromPayURL(req.Result.PayURL, baseURL, req.Gateway)}, nil
 	}
 
 	invoicePath := "/viewinvoice.php?id=" + invoiceID
@@ -44,16 +47,15 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 	}
 	loaded, err := fetchInvoiceAuth(ctx, env, &fetch.Request{Method: http.MethodGet, URL: baseURL + invoicePath})
 	if err != nil {
-		return nil, err
+		return provider.PayQRResolution{}, err
 	}
 	if status := invoiceStatus(loaded.doc); status == "paid" || status == "cancelled" || status == "refunded" {
-		return nil, fmt.Errorf("%w: 账单 %s 状态为 %s，无需支付", ErrInvoiceNotUnpaid, invoiceID, status)
+		return provider.PayQRResolution{}, fmt.Errorf("%w: 账单 %s 状态为 %s，无需支付", ErrInvoiceNotUnpaid, invoiceID, status)
 	}
 
 	gwForm, currentGW, offered := findGatewaySwitchForm(loaded.doc)
 	targets := pickQRGateways(req.Gateway, currentGW, offered)
 	if len(targets) == 0 {
-		// 账单页未提供切换菜单，直接从当前账单页提取
 		targets = []string{cmp.Or(req.Gateway, currentGW)}
 	}
 
@@ -63,7 +65,11 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 
 	for _, target := range targets {
 		pageForGW := activePage
-		if target != "" && !strings.EqualFold(target, activeGW) && gwForm != nil {
+		if target != "" && !strings.EqualFold(target, activeGW) {
+			if gwForm == nil {
+				// 切换后的页面若不再提供网关下拉框，不再错把旧页当下一个网关提取
+				break
+			}
 			switched, switchErr := switchInvoiceGateway(ctx, env, baseURL, activePage, gwForm, target)
 			if switchErr != nil {
 				env.Logger().Warn("whmcs switch invoice gateway failed", "invoice", invoiceID, "gateway", target, "err", switchErr)
@@ -74,11 +80,18 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 			activeGW = target
 			gwForm, _, _ = findGatewaySwitchForm(switched.doc)
 		}
-		qrs := extractFromInvoicePage(ctx, env, baseURL, pageForGW, target)
+		qrs, qErr := extractFromInvoicePage(ctx, env, baseURL, pageForGW, target)
+		if errors.Is(qErr, provider.ErrSessionExpired) {
+			return provider.PayQRResolution{}, provider.ErrSessionExpired
+		}
 		collected = append(collected, qrs...)
+		// 自动模式下拿到原生扫码串即停，避免连续修改账单默认网关引发冲突
+		if req.Gateway == "" && hasNativeQR(collected) {
+			break
+		}
 	}
 
-	// 若未提取到任何原生扫码串，但当前未尝试原默认网关（如 stripe_next），再尝试跟进原默认网关拿外部托管收银台直链
+	// 自动模式下未拿到任何扫码串且未试过原默认网关（如 stripe_next），再尝试跟进原默认网关提取免登收银台直链
 	if len(collected) == 0 && req.Gateway == "" && currentGW != "" && !containsFold(targets, currentGW) {
 		pageForGW := activePage
 		if !strings.EqualFold(currentGW, activeGW) && gwForm != nil {
@@ -86,20 +99,34 @@ func ResolveInvoicePayQRs(ctx context.Context, env provider.Env, baseURL string,
 				pageForGW = switched
 			}
 		}
-		collected = append(collected, extractFromInvoicePage(ctx, env, baseURL, pageForGW, currentGW)...)
+		if qrs, qErr := extractFromInvoicePage(ctx, env, baseURL, pageForGW, currentGW); qErr == nil {
+			collected = append(collected, qrs...)
+		}
 	}
 
 	normalized := payqr.Normalize(collected)
 	if len(normalized) == 0 {
-		return payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, baseURL+"/viewinvoice.php?id="+invoiceID), baseURL, cmp.Or(req.Gateway, currentGW)), nil
+		return provider.PayQRResolution{
+			QRs:       payqr.FallbackFromPayURL(cmp.Or(req.Result.PayURL, baseURL+"/viewinvoice.php?id="+invoiceID), baseURL, cmp.Or(req.Gateway, currentGW)),
+			InvoiceID: invoiceID,
+		}, nil
 	}
-	return normalized, nil
+	return provider.PayQRResolution{QRs: normalized, InvoiceID: invoiceID}, nil
 }
 
 func fetchInvoiceAuth(ctx context.Context, env provider.Env, req *fetch.Request) (*page, error) {
 	loaded, err := fetchPage(ctx, env, req)
 	if err != nil {
 		return nil, err
+	}
+	if chooser := accountChooser(loaded); chooser != nil {
+		var helper Provider
+		if err := helper.chooseAccount(ctx, env, loaded, chooser); err != nil {
+			return nil, err
+		}
+		if loaded, err = fetchPage(ctx, env, req); err != nil {
+			return nil, err
+		}
 	}
 	if strings.Contains(loaded.resp.URL, "email_verification") {
 		return nil, fmt.Errorf("%w: account email is not verified", provider.ErrSessionExpired)
@@ -111,9 +138,12 @@ func fetchInvoiceAuth(ctx context.Context, env provider.Env, req *fetch.Request)
 }
 
 func invoiceStatus(doc *goquery.Document) string {
-	// WHMCS 账单状态徽章常见类名：.invoice-status .paid / .unpaid / .cancelled / .refunded
-	for _, cls := range []string{".invoice-status .paid", ".invoice-status .cancelled", ".invoice-status .refunded", "span.paid", "span.cancelled", "span.refunded"} {
-		if node := doc.Find(cls).First(); node.Length() > 0 {
+	for _, sel := range []string{
+		".invoice-status .unpaid", ".invoice-status .paid", ".invoice-status .cancelled", ".invoice-status .refunded",
+		".invoice-status .badge", ".invoice-status .label",
+		"span.unpaid", "span.paid", "span.cancelled", "span.refunded",
+	} {
+		if node := doc.Find(sel).First(); node.Length() > 0 {
 			text := strings.ToLower(htmlutil.CleanText(node.Text()))
 			switch {
 			case strings.Contains(text, "unpaid") || strings.Contains(text, "未付"):
@@ -186,7 +216,7 @@ func switchInvoiceGateway(ctx context.Context, env provider.Env, baseURL string,
 	return fetchInvoiceAuth(ctx, env, req)
 }
 
-// pickQRGateways 按「显式指定 → 支付宝系 → 微信系 → 聚合系 → 当前默认」选出最多 2 个值得提取二维码的网关。
+// pickQRGateways 按「显式指定 → 支付宝系 → 微信系 → 聚合系 → 当前默认」选出候选网关。
 func pickQRGateways(preferred, current string, offered []string) []string {
 	if preferred = strings.TrimSpace(preferred); preferred != "" {
 		if matched := matchGateway(preferred, offered); matched != "" {
@@ -257,39 +287,48 @@ func containsFold(items []string, target string) bool {
 }
 
 // extractFromInvoicePage 先在账单页内直接提取内嵌二维码，再跟进支付按钮/表单到外部收银台提取。
-func extractFromInvoicePage(ctx context.Context, env provider.Env, baseURL string, inv *page, gateway string) []domain.PayQR {
+func extractFromInvoicePage(ctx context.Context, env provider.Env, baseURL string, inv *page, gateway string) ([]domain.PayQR, error) {
 	// 1. 直接扫描账单页本身（覆盖 AlipayF2F / MotionPay 等直接在 viewinvoice.php 内嵌二维码的模块）
 	direct := payqr.ExtractFromResponse(inv.resp.URL, inv.resp.Body, baseURL, gateway)
 	if hasNativeQR(direct) {
-		return direct
+		return direct, nil
 	}
 
-	// 2. 在支付按钮容器查找支付提交表单或跳转链接
+	// 2. 优先在明确的支付按钮容器内查找；若主题无该容器，严格限制只匹配 /modules/gateways/ 入口，绝不误抓页眉页脚外链
 	container := inv.doc.Find(".payment-btn-container, #payment-btn-container, .invoice-payment-container").First()
-	if container.Length() == 0 {
+	strictScope := container.Length() == 0
+	if strictScope {
 		container = inv.doc.Selection
 	}
 
-	if payForm := findPaymentActionForm(container, inv.resp.URL); payForm != nil {
-		if qrs := followPaymentForm(ctx, env, baseURL, inv.resp.URL, payForm, gateway, 0); len(qrs) > 0 {
-			return qrs
+	if payForm := findPaymentActionForm(container, inv.resp.URL, strictScope); payForm != nil {
+		qrs, err := followPaymentForm(ctx, env, baseURL, inv.resp.URL, payForm, gateway, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(qrs) > 0 {
+			return qrs, nil
 		}
 	}
-	if payLink := findPaymentActionLink(container, inv.resp.URL, baseURL); payLink != "" {
-		if qrs := followPaymentURL(ctx, env, baseURL, payLink, gateway, 0); len(qrs) > 0 {
-			return qrs
+	if payLink := findPaymentActionLink(container, inv.resp.URL, baseURL, strictScope); payLink != "" {
+		qrs, err := followPaymentURL(ctx, env, baseURL, payLink, gateway, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(qrs) > 0 {
+			return qrs, nil
 		}
 	}
-	return direct
+	return direct, nil
 }
 
-func findPaymentActionForm(scope *goquery.Selection, pageURL string) *goquery.Selection {
+func findPaymentActionForm(scope *goquery.Selection, pageURL string, strict bool) *goquery.Selection {
 	var found *goquery.Selection
 	scope.Find("form").EachWithBreak(func(_ int, form *goquery.Selection) bool {
 		if form.Find(`select[name="gateway"]`).Length() > 0 {
 			return true
 		}
-		if form.Find(`input[name="applycredit"], input[name="creditamount"], input[name="ccnumber"], input[name="cardnum"], input[name="password"]`).Length() > 0 {
+		if hasSensitiveOrCardInputs(form) {
 			return true
 		}
 		action := strings.TrimSpace(form.AttrOr("action", ""))
@@ -298,7 +337,10 @@ func findPaymentActionForm(scope *goquery.Selection, pageURL string) *goquery.Se
 		}
 		resolved := htmlutil.Resolve(pageURL, action)
 		lower := strings.ToLower(resolved)
-		if strings.Contains(lower, "viewinvoice.php") || strings.Contains(lower, "login") || strings.Contains(lower, "logout") {
+		if strings.Contains(lower, "viewinvoice.php") || strings.Contains(lower, "login") || strings.Contains(lower, "logout") || strings.Contains(lower, "addfunds") || strings.Contains(lower, "search") {
+			return true
+		}
+		if strict && !strings.Contains(lower, "/modules/gateways/") {
 			return true
 		}
 		found = form
@@ -307,7 +349,22 @@ func findPaymentActionForm(scope *goquery.Selection, pageURL string) *goquery.Se
 	return found
 }
 
-func findPaymentActionLink(scope *goquery.Selection, pageURL, baseURL string) string {
+func hasSensitiveOrCardInputs(form *goquery.Selection) bool {
+	blocked := false
+	form.Find("input[name], select[name]").EachWithBreak(func(_ int, node *goquery.Selection) bool {
+		name := strings.ToLower(strings.TrimSpace(node.AttrOr("name", "")))
+		for _, kw := range []string{"applycredit", "creditamount", "ccnumber", "cardnum", "cardno", "cardnumber", "pan", "cvv", "cvc", "password"} {
+			if name == kw || strings.Contains(name, kw) {
+				blocked = true
+				return false
+			}
+		}
+		return true
+	})
+	return blocked
+}
+
+func findPaymentActionLink(scope *goquery.Selection, pageURL, baseURL string, strict bool) string {
 	var found string
 	scope.Find("a[href]").EachWithBreak(func(_ int, a *goquery.Selection) bool {
 		href := strings.TrimSpace(a.AttrOr("href", ""))
@@ -319,8 +376,15 @@ func findPaymentActionLink(scope *goquery.Selection, pageURL, baseURL string) st
 		if strings.Contains(lower, "viewinvoice.php") || strings.Contains(lower, "dl.php") || strings.Contains(lower, "clientarea.php") || strings.Contains(lower, "logout") {
 			return true
 		}
+		if strict {
+			if strings.Contains(lower, "/modules/gateways/") {
+				found = resolved
+				return false
+			}
+			return true
+		}
 		isGatewayScript := strings.Contains(lower, "/modules/gateways/") || strings.Contains(lower, "pay") || strings.Contains(lower, "checkout")
-		isExternal := !sameOriginHost(resolved, baseURL)
+		isExternal := !payqr.SameOrigin(resolved, baseURL)
 		if isGatewayScript || isExternal {
 			found = resolved
 			return false
@@ -330,27 +394,30 @@ func findPaymentActionLink(scope *goquery.Selection, pageURL, baseURL string) st
 	return found
 }
 
-const maxCashierHops = 2
+const maxCashierHops = 3
 
-func followPaymentForm(ctx context.Context, env provider.Env, baseURL, pageURL string, form *goquery.Selection, gateway string, depth int) []domain.PayQR {
-	if depth > maxCashierHops {
-		return nil
+func followPaymentForm(ctx context.Context, env provider.Env, baseURL, pageURL string, form *goquery.Selection, gateway string, depth int) ([]domain.PayQR, error) {
+	if depth >= maxCashierHops {
+		return nil, nil
 	}
 	action := htmlutil.Resolve(pageURL, form.AttrOr("action", ""))
 	if action == "" {
-		return nil
+		return nil, nil
 	}
-	// 如果目标本身是 Stripe Checkout 等已知外部托管页，不额外请求外部页以免触发反爬，直接返回直链二维码
-	if isDirectCashierHost(action) {
-		return payqr.FallbackFromPayURL(action, baseURL, gateway)
+	if direct := payqr.FallbackFromPayURL(action, baseURL, gateway); hasNativeQR(direct) || isDirectCashierHost(action) {
+		return direct, nil
+	}
+	safeURL, err := payqr.ValidateFetchURL(action, baseURL)
+	if err != nil {
+		return nil, nil
 	}
 	values := htmlutil.FormValues(form)
 	method := strings.ToUpper(strings.TrimSpace(form.AttrOr("method", http.MethodPost)))
-	req := &fetch.Request{Method: method, URL: action}
+	req := &fetch.Request{Method: method, URL: safeURL, NoRedirect: true}
 	if method == http.MethodGet {
-		parsed, err := url.Parse(action)
+		parsed, err := url.Parse(safeURL)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		q := parsed.Query()
 		for k, vs := range values {
@@ -366,57 +433,120 @@ func followPaymentForm(ctx context.Context, env provider.Env, baseURL, pageURL s
 	return executeCashierRequest(ctx, env, baseURL, req, gateway, depth)
 }
 
-func followPaymentURL(ctx context.Context, env provider.Env, baseURL, targetURL, gateway string, depth int) []domain.PayQR {
-	if depth > maxCashierHops || targetURL == "" {
-		return nil
+func followPaymentURL(ctx context.Context, env provider.Env, baseURL, targetURL, gateway string, depth int) ([]domain.PayQR, error) {
+	if depth >= maxCashierHops || targetURL == "" {
+		return nil, nil
 	}
-	if isDirectCashierHost(targetURL) {
-		return payqr.FallbackFromPayURL(targetURL, baseURL, gateway)
+	if direct := payqr.FallbackFromPayURL(targetURL, baseURL, gateway); hasNativeQR(direct) || isDirectCashierHost(targetURL) {
+		return direct, nil
 	}
-	return executeCashierRequest(ctx, env, baseURL, &fetch.Request{Method: http.MethodGet, URL: targetURL}, gateway, depth)
+	safeURL, err := payqr.ValidateFetchURL(targetURL, baseURL)
+	if err != nil {
+		return nil, nil
+	}
+	return executeCashierRequest(ctx, env, baseURL, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true}, gateway, depth)
 }
 
-func executeCashierRequest(ctx context.Context, env provider.Env, baseURL string, req *fetch.Request, gateway string, depth int) []domain.PayQR {
-	// 跨域访问第三方收银台时使用干净无 Cookie 会话，绝不向外部网关发送商家账号 Cookie。
-	sess := env.Session
-	if !sameOriginHost(req.URL, baseURL) {
-		sess = isolatedSession(req.URL, env.Session)
-	}
-	resp, err := env.Client.Do(ctx, sess, req)
-	if err != nil {
-		// 即使无法继续拉取收银台内容，只要目标已是外部收银台 URL 仍可返回直链二维码
-		if !sameOriginHost(req.URL, baseURL) {
-			return payqr.FallbackFromPayURL(req.URL, baseURL, gateway)
+// executeCashierRequest 手动步进处理重定向（NoRedirect: true）：
+//   - 遇 3xx Location 为 alipays:// / weixin:// / qr.alipay.com 立刻返回原生码；
+//   - 每跳强制校验 SSRF（拦截内网/环回/元数据 IP）；
+//   - 跨域跳转时立即切换全新空 Cookie 会话，绝不向第三方泄漏商家 Cookie 或反向污染账号会话。
+func executeCashierRequest(ctx context.Context, env provider.Env, baseURL string, initial *fetch.Request, gateway string, depth int) ([]domain.PayQR, error) {
+	req := initial
+	for hop := depth; hop < maxCashierHops; hop++ {
+		if _, err := payqr.ValidateFetchURL(req.URL, baseURL); err != nil {
+			return nil, nil
 		}
-		return nil
-	}
-	if resp.StatusCode >= http.StatusBadRequest {
-		if !sameOriginHost(resp.URL, baseURL) {
-			return payqr.FallbackFromPayURL(resp.URL, baseURL, gateway)
+		sess := env.Session
+		isExternal := !payqr.SameOrigin(req.URL, baseURL)
+		if isExternal {
+			var err error
+			sess, err = isolatedSession(req.URL, env.Session)
+			if err != nil {
+				return payqr.FallbackFromPayURL(req.URL, baseURL, gateway), nil
+			}
 		}
-		return nil
-	}
-	qrs := payqr.ExtractFromResponse(resp.URL, resp.Body, baseURL, gateway)
-	if hasNativeQR(qrs) {
-		return qrs
-	}
-	// 部分网关中间页返回一个自动提交到支付宝/Antom 的隐藏表单，最多继续跟进 1 次
-	if depth < maxCashierHops {
-		if doc, err := htmlutil.Parse(resp.Body); err == nil {
-			if nextForm := findAutoSubmitForm(doc, resp.URL); nextForm != nil {
-				if next := followPaymentForm(ctx, env, baseURL, resp.URL, nextForm, gateway, depth+1); len(next) > 0 {
-					return next
+		req.NoRedirect = true
+		resp, err := env.Client.Do(ctx, sess, req)
+		if err != nil {
+			if isExternal {
+				return payqr.FallbackFromPayURL(req.URL, baseURL, gateway), nil
+			}
+			return nil, nil
+		}
+
+		// 手动处理 3xx 重定向
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				break
+			}
+			resolved := htmlutil.Resolve(req.URL, loc)
+			// 直接跳到原生扫码协议或 qr.alipay.com：立即提取返回，不发请求
+			if direct := payqr.FallbackFromPayURL(resolved, baseURL, gateway); hasNativeQR(direct) {
+				return direct, nil
+			}
+			// 跳回同域登录页：明确报告会话失效
+			if payqr.SameOrigin(resolved, baseURL) && (strings.Contains(strings.ToLower(resolved), "/login") || strings.Contains(strings.ToLower(resolved), "login.php")) {
+				return nil, provider.ErrSessionExpired
+			}
+			// 跳到 Stripe / PayPal 等强反爬收银台：直接返回直链二维码
+			if isDirectCashierHost(resolved) {
+				return payqr.FallbackFromPayURL(resolved, baseURL, gateway), nil
+			}
+			safeNext, valErr := payqr.ValidateFetchURL(resolved, baseURL)
+			if valErr != nil {
+				return nil, nil
+			}
+			req = &fetch.Request{Method: http.MethodGet, URL: safeNext, NoRedirect: true}
+			continue
+		}
+
+		if resp.StatusCode >= http.StatusBadRequest {
+			if isExternal {
+				return payqr.FallbackFromPayURL(cmp.Or(resp.URL, req.URL), baseURL, gateway), nil
+			}
+			return nil, nil
+		}
+
+		finalURL := cmp.Or(resp.URL, req.URL)
+		if payqr.SameOrigin(finalURL, baseURL) {
+			if doc, parseErr := htmlutil.Parse(resp.Body); parseErr == nil && isLoginPage(doc, finalURL) {
+				return nil, provider.ErrSessionExpired
+			}
+		}
+		qrs := payqr.ExtractFromResponse(finalURL, resp.Body, baseURL, gateway)
+		if hasNativeQR(qrs) {
+			return qrs, nil
+		}
+		// 中间网关页返回自动提交的纯 hidden 跳转表单：再安全跟进 1 步
+		if hop+1 < maxCashierHops {
+			if doc, parseErr := htmlutil.Parse(resp.Body); parseErr == nil {
+				if nextForm := findAutoSubmitForm(doc, finalURL, resp.Body); nextForm != nil {
+					nextQRs, nextErr := followPaymentForm(ctx, env, baseURL, finalURL, nextForm, gateway, hop+1)
+					if nextErr != nil {
+						return nil, nextErr
+					}
+					if len(nextQRs) > 0 {
+						return nextQRs, nil
+					}
 				}
 			}
 		}
+		return qrs, nil
 	}
-	return qrs
+	if !payqr.SameOrigin(req.URL, baseURL) {
+		return payqr.FallbackFromPayURL(req.URL, baseURL, gateway), nil
+	}
+	return nil, nil
 }
 
-func findAutoSubmitForm(doc *goquery.Document, pageURL string) *goquery.Selection {
+// findAutoSubmitForm 仅匹配明确的网关自动提交跳转表单（纯 hidden 输入框或页面含 .submit() 脚本），避免误提普通表单。
+func findAutoSubmitForm(doc *goquery.Document, pageURL string, rawBody []byte) *goquery.Selection {
+	hasAutoScript := strings.Contains(strings.ToLower(string(rawBody)), ".submit()")
 	var found *goquery.Selection
 	doc.Find("form[action]").EachWithBreak(func(_ int, form *goquery.Selection) bool {
-		if form.Find(`input[name="password"], input[name="ccnumber"], input[name="cardnum"]`).Length() > 0 {
+		if hasSensitiveOrCardInputs(form) {
 			return true
 		}
 		action := strings.TrimSpace(form.AttrOr("action", ""))
@@ -427,46 +557,26 @@ func findAutoSubmitForm(doc *goquery.Document, pageURL string) *goquery.Selectio
 		if resolved == pageURL {
 			return true
 		}
+		hasVisibleTextInput := form.Find(`input[type="text"], input[type="email"], input[type="tel"], input[type="number"], textarea`).Length() > 0
+		if hasVisibleTextInput {
+			return true
+		}
+		hasHidden := form.Find(`input[type="hidden"]`).Length() > 0
+		if !hasHidden && !hasAutoScript {
+			return true
+		}
 		found = form
 		return false
 	})
 	return found
 }
 
-func isolatedSession(targetURL string, base *fetch.Session) *fetch.Session {
+func isolatedSession(targetURL string, base *fetch.Session) (*fetch.Session, error) {
 	ua := ""
 	if base != nil {
 		ua = base.UserAgent()
 	}
-	sess, err := fetch.NewSession(targetURL, nil, ua)
-	if err != nil {
-		return nil
-	}
-	return sess
-}
-
-func sameOriginHost(rawURL, baseURL string) bool {
-	u1, err1 := url.Parse(rawURL)
-	u2, err2 := url.Parse(baseURL)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	h1 := strings.TrimPrefix(strings.ToLower(u1.Hostname()), "www.")
-	h2 := strings.TrimPrefix(strings.ToLower(u2.Hostname()), "www.")
-	if h1 == "" || h1 != h2 {
-		return false
-	}
-	return effectivePort(u1) == effectivePort(u2)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
+	return fetch.NewSession(targetURL, nil, ua)
 }
 
 // isDirectCashierHost Stripe Checkout / PayPal 等强反爬 SPA 收银台不做服务端二次抓取，直接将直链生成二维码。
@@ -476,7 +586,7 @@ func isDirectCashierHost(rawURL string) bool {
 		return false
 	}
 	h := strings.ToLower(u.Hostname())
-	return strings.HasSuffix(h, "checkout.stripe.com") || h == "checkout.stripe.com" || strings.HasSuffix(h, ".paypal.com") || h == "paypal.com"
+	return h == "checkout.stripe.com" || strings.HasSuffix(h, ".stripe.com") || h == "paypal.com" || strings.HasSuffix(h, ".paypal.com")
 }
 
 func hasNativeQR(qrs []domain.PayQR) bool {
@@ -487,6 +597,3 @@ func hasNativeQR(qrs []domain.PayQR) bool {
 	}
 	return false
 }
-
-// ErrInvoiceNotUnpaid 用于区分明确无需付款的账单（保留语义清晰）。
-var ErrInvoiceNotUnpaid = errors.New("invoice is not unpaid")

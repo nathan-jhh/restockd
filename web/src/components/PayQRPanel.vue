@@ -1,12 +1,13 @@
 <script setup lang="ts">
-// 支付二维码面板：支持原生支付宝 / 微信二维码、免登收银台直链码与账单兜底码，支持按需刷新与切换支付方式
-import { computed, ref } from 'vue'
+// 支付二维码面板：支持原生支付宝 / 微信二维码、免登收银台直链码与账单兜底码，支持按需刷新、切换支付方式与内网 HTTP 复制降级
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NIcon, NQrCode, NSpace, NTag, NText, useMessage } from 'naive-ui'
 import { CopyOutline, DownloadOutline, OpenOutline, RefreshOutline } from '@vicons/ionicons5'
 import { ordersApi } from '@/api'
 import type { Order, OrderStatus, PayQR, PayQRKind } from '@/api/types'
 import { useAction } from '@/composables/useAsync'
 import { hasTime } from '@/utils/format'
+import { safeDeepLink, safeHttpUrl } from '@/utils/url'
 import TimeAgo from './TimeAgo.vue'
 
 const props = withDefaults(
@@ -26,12 +27,23 @@ const emit = defineEmits<{ (e: 'updated', order: Order): void }>()
 const message = useMessage()
 const act = useAction()
 const busyKey = ref<string | null>(null)
+const nowMs = ref(Date.now())
+let tickTimer: ReturnType<typeof setInterval> | null = null
+
+onMounted(() => {
+  tickTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 30000)
+})
+onBeforeUnmount(() => {
+  if (tickTimer) clearInterval(tickTimer)
+})
 
 const displayQRs = computed<PayQR[]>(() => {
   if (props.payQrs && props.payQrs.length > 0) return props.payQrs
-  const url = props.payUrl?.trim()
+  const url = safeHttpUrl(props.payUrl)
   if (!url) return []
-  const isStripe = /checkout\.stripe\.com/i.test(url)
+  const isStripe = /^https?:\/\/(?:[^/]+\.)?stripe\.com\//i.test(url)
   return [
     {
       kind: isStripe ? 'cashier' : 'invoice',
@@ -75,7 +87,7 @@ const kindTagType = (kind: PayQRKind): 'info' | 'success' | 'warning' | 'default
 
 const isExpired = (qr: PayQR): boolean => {
   if (!qr.expires_at || !hasTime(qr.expires_at)) return false
-  return Date.parse(qr.expires_at) <= Date.now()
+  return Date.parse(qr.expires_at) <= nowMs.value
 }
 
 const refresh = async (gateway?: string) => {
@@ -85,6 +97,7 @@ const refresh = async (gateway?: string) => {
   try {
     const updated = await act(() => ordersApi.refreshPayQR(props.orderId!, gateway))
     if (updated) {
+      nowMs.value = Date.now()
       emit('updated', updated)
       message.success(gateway ? '已切换并刷新支付二维码' : '支付二维码已刷新')
     }
@@ -95,11 +108,32 @@ const refresh = async (gateway?: string) => {
 
 const copyContent = async (content: string) => {
   try {
-    await navigator.clipboard.writeText(content)
-    message.success('已复制二维码内容')
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(content)
+      message.success('已复制二维码内容')
+      return
+    }
   } catch {
-    message.warning('复制失败，请手动打开链接')
+    // 降级到 execCommand（适配内网 HTTP 访问场景）
   }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = content
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    if (ok) {
+      message.success('已复制二维码内容')
+      return
+    }
+  } catch {
+    // 忽略降级失败
+  }
+  message.warning('复制失败，请手动打开链接')
 }
 </script>
 
@@ -159,7 +193,15 @@ const copyContent = async (content: string) => {
         </n-text>
 
         <n-space :size="6" justify="center" wrap class="qr-actions">
-          <n-button v-if="qr.deep_link" tag="a" :href="qr.deep_link" size="tiny" type="info" secondary>
+          <n-button
+            v-if="safeDeepLink(qr.deep_link)"
+            tag="a"
+            :href="safeDeepLink(qr.deep_link)"
+            rel="noopener noreferrer"
+            size="tiny"
+            type="info"
+            secondary
+          >
             <template #icon><n-icon><OpenOutline /></n-icon></template>
             打开支付宝
           </n-button>

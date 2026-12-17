@@ -129,7 +129,7 @@ const submit = async (dryRun: boolean) => {
         <n-alert v-if="product.last_order" :type="product.last_order.status === 'placed' ? 'warning' : 'default'" :show-icon="false">
           <n-space :size="6" align="center">
             <n-text>最近一次下单：</n-text>
-            <LastOrderTag :order="product.last_order" />
+            <LastOrderTag :order="product.last_order" @updated="(value) => emit('ordered', value)" />
           </n-space>
           <n-text v-if="product.last_order.error" type="error" class="error">{{ product.last_order.error }}</n-text>
         </n-alert>
@@ -151,7 +151,12 @@ const submit = async (dryRun: boolean) => {
       </template>
     </n-drawer-content>
   </n-drawer>
-  <OrderResultModal :order="result" @close="result = null" @cancelled="(value) => (result = value)" @updated="(value) => (result = value)" />
+  <OrderResultModal
+    :order="result"
+    @close="result = null"
+    @cancelled="(value) => { result = value; emit('ordered', value) }"
+    @updated="(value) => { result = value; emit('ordered', value) }"
+  />
 </template>
 
 <style scoped>

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/payqr"
@@ -69,6 +70,19 @@ func TestTelegramSendSinglePhotoAndFallback(t *testing.T) {
 		t.Fatalf("unexpected reply_markup: %q", gotMarkup)
 	}
 
+	// 验证超长 Body 裁剪后仍保留付款链接且不超 1024 UTF-16 码元
+	longCaption := formatTelegramCaption(Message{
+		Title: "DMIT 锁单成功",
+		Body:  strings.Repeat("🔥测试超长商品描述", 120),
+		URL:   "https://www.dmit.io/viewinvoice.php?id=123",
+	}, msg.QRs[0])
+	if !strings.Contains(longCaption, "https://www.dmit.io/viewinvoice.php?id=123") {
+		t.Fatalf("long caption dropped pay url: %q", longCaption)
+	}
+	if n := len(utf16.Encode([]rune(longCaption))); n > 1024 {
+		t.Fatalf("caption exceeds 1024 UTF-16 units: %d", n)
+	}
+
 	// 验证 sendPhoto 失败时自动回退 sendMessage
 	var paths []string
 	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -126,18 +140,29 @@ func TestTelegramSendMediaGroup(t *testing.T) {
 	}
 }
 
-func TestBuildMIMEWithEmbeddedQR(t *testing.T) {
+func TestBuildMIMEWithEmbeddedQRRandBoundaryAndHeaderSanitization(t *testing.T) {
 	png, _ := payqr.EncodePNG("https://qr.alipay.com/bax_mail", 256)
-	raw := string(BuildMIME("bot@example.com", []string{"me@example.com"}, Message{
+	msg := Message{
 		Title: "DMIT 锁单成功: LAX.Pro.WEE",
-		Body:  "应付 36.90 USD",
+		Body:  "第一行\r\n第二行",
 		URL:   "https://www.dmit.io/viewinvoice.php?id=999",
 		QRs:   []QRCode{{Kind: domain.PayQRAlipay, Label: "支付宝扫码", Native: true, Note: "扫码直付", PNG: png}},
-	}))
+	}
+	raw1 := string(BuildMIME("bot@example.com\r\nBcc: evil@attacker.test", []string{"me@example.com"}, msg))
+	raw2 := string(BuildMIME("bot@example.com", []string{"me@example.com"}, msg))
 	for _, want := range []string{"multipart/alternative", "multipart/related", "Content-Type: text/html", "cid:payqr-0@restockd", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "支付宝扫码"} {
-		if !strings.Contains(raw, want) {
+		if !strings.Contains(raw1, want) {
 			t.Fatalf("MIME missing %q", want)
 		}
+	}
+	if strings.Contains(raw1, "\r\nBcc:") {
+		t.Fatalf("header CRLF injection was not stripped: %s", raw1[:300])
+	}
+	if strings.Contains(raw1, "\r\r\n") {
+		t.Fatalf("double CR produced in MIME body")
+	}
+	if raw1 == raw2 {
+		t.Fatal("expected random MIME boundaries across calls")
 	}
 
 	// 无二维码时保持纯文本兼容

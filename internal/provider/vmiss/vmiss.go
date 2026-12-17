@@ -691,6 +691,6 @@ func (p *Provider) CancelOrder(ctx context.Context, env provider.Env, result dom
 }
 
 // ResolvePayQRs 实现 provider.PayQRResolver。
-func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) ([]domain.PayQR, error) {
+func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req provider.PayQRRequest) (provider.PayQRResolution, error) {
 	return p.whmcs.ResolvePayQRs(ctx, env, req)
 }

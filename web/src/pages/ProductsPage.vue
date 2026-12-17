@@ -22,7 +22,7 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { productsApi } from '@/api'
-import type { EventType, Product, StockStatus } from '@/api/types'
+import type { EventType, Order, Product, StockStatus } from '@/api/types'
 import { errorText, useAction, useBusy } from '@/composables/useAsync'
 import { onLive } from '@/composables/useLive'
 import { useProductHiding } from '@/composables/useProductHiding'
@@ -308,6 +308,40 @@ watch(sortBy, (value) => {
   }
 })
 
+function applyOrderUpdate(order: Order) {
+  const summary = {
+    order_id: order.id,
+    site_id: order.site_id,
+    product_name: order.product_name,
+    status: order.status,
+    created_at: order.created_at,
+    total: order.result?.total,
+    pay_url: order.result?.pay_url,
+    pay_qrs: order.result?.pay_qrs,
+    invoice_id: order.result?.invoice_id,
+    error: order.error,
+  }
+  products.value = products.value.map((p) => {
+    if (p.site_id !== order.site_id || p.id !== order.product_id) return p
+    return {
+      ...p,
+      last_order: summary,
+      last_placed_at: order.status === 'placed' ? order.created_at : p.last_placed_at,
+    }
+  })
+  if (orderProduct.value && orderProduct.value.site_id === order.site_id && orderProduct.value.id === order.product_id) {
+    orderProduct.value = {
+      ...orderProduct.value,
+      last_order: summary,
+      last_placed_at: order.status === 'placed' ? order.created_at : orderProduct.value.last_placed_at,
+    }
+  }
+}
+
+onLive('order', (order) => {
+  applyOrderUpdate(order)
+})
+
 onLive('event', (event) => {
   if (!refreshEventTypes.includes(event.type)) return
   if (liveTimer) clearTimeout(liveTimer)
@@ -372,7 +406,7 @@ const rowKey = (row: Product): string => `${row.site_id}/${row.id}`
 function renderName(row: Product) {
   const tags = [
     row.no_discount ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => '优惠不可用') : null,
-    row.last_order ? h('span', { onClick: (event: MouseEvent) => event.stopPropagation() }, [h(LastOrderTag, { order: row.last_order })]) : null,
+    row.last_order ? h('span', { onClick: (event: MouseEvent) => event.stopPropagation() }, [h(LastOrderTag, { order: row.last_order, onUpdated: applyOrderUpdate })]) : null,
   ]
   return h('div', [h(ProductTitle, { name: row.name, url: row.url }), h(NSpace, { size: 4, style: 'margin-top: 2px' }, () => tags)])
 }
@@ -555,7 +589,7 @@ const columns = computed<DataTableColumns<Product>>(() => [
                     </div>
                   </n-space>
                   <div v-if="product.last_order" class="last-order" @click.stop>
-                    <LastOrderTag :order="product.last_order" />
+                    <LastOrderTag :order="product.last_order" @updated="applyOrderUpdate" />
                   </div>
                   <template #footer>
                     <div class="card-footer">
@@ -611,7 +645,7 @@ const columns = computed<DataTableColumns<Product>>(() => [
                 </div>
               </n-space>
               <div v-if="product.last_order" class="last-order" @click.stop>
-                <LastOrderTag :order="product.last_order" />
+                <LastOrderTag :order="product.last_order" @updated="applyOrderUpdate" />
               </div>
               <template #footer>
                 <div class="card-footer">

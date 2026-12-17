@@ -203,6 +203,12 @@ type PayQRRequest struct {
 	Gateway string
 }
 
+// PayQRResolution 提取支付二维码的结果（除二维码外可回填反查到的账单号）。
+type PayQRResolution struct {
+	QRs       []domain.PayQR
+	InvoiceID string
+}
+
 // PayQRResolver 可选能力：锁单后从站点账单页 / 收银台提取支付二维码（支付宝 / 微信 / 免登收银台直链）。
 //
 // 实现约定：
@@ -210,7 +216,7 @@ type PayQRRequest struct {
 //   - 仅操作已有账单，严禁创建新订单；
 //   - 提取不到原生码时不视为致命错误，可返回已识别的外部收银台链接或空切片（由引擎用 PayURL 兜底）。
 type PayQRResolver interface {
-	ResolvePayQRs(ctx context.Context, env Env, req PayQRRequest) ([]domain.PayQR, error)
+	ResolvePayQRs(ctx context.Context, env Env, req PayQRRequest) (PayQRResolution, error)
 }
 
 // SessionInfo 会话检查结果。
