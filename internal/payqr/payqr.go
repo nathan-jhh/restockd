@@ -38,6 +38,15 @@ var (
 	jsQRCallPattern = regexp.MustCompile(`(?i)(?:makeCode|qrcode|qr_code|qrCodeUrl|code_url|codeUrl|qr_url|paymentUrl|payment_url)\s*[:=(]\s*["']([^"'\\]{10,1000})["']`)
 	// HTML data-qr / data-qrcode / data-code-url 属性
 	htmlDataQRPattern = regexp.MustCompile(`(?i)data-(?:qr|qrcode|code-url)\s*=\s*["']([^"']{10,1000})["']`)
+	// 第三方聚合收银台二维码图片 src 中的目标 URL 参数（如 /wxcode.images?wxurl=http%3A%2F%2F...）
+	imgQRParamPattern = regexp.MustCompile(`(?i)<img[^>]+src\s*=\s*["']([^"']*(?:wxcode|qrcode|qr\.php|qrimg)[^"']*[?&](?:wxurl|qrurl|url|text|data)=[^"']+)["']`)
+	// 第三方收银台 JS 中明确给出的扫码直连地址（如 var scanUrl = 'https://.../pay/id/....html?go=1'）
+	jsScanURLPattern = regexp.MustCompile(`(?i)\b(?:var|let|const)\s+(?:scanUrl|openUrl)\s*=\s*["'](https?://[^"'\\]{10,1000})["']`)
+	// 第三方收银台剩余秒数倒计时（如 var remaining = parseInt('824', 10)）
+	jsRemainingSecPattern = regexp.MustCompile(`(?i)\b(?:var|let|const)\s+(?:remaining|left)\s*=\s*parseInt\(\s*["'](\d{1,5})["']`)
+	// 轻量中转页的 JS / meta 跳转链接
+	jsLocationJumpPattern = regexp.MustCompile(`(?i)window\.location\.(?:replace|assign)\(\s*["'](https?://[^"'\\]{10,1000})["']\s*\)`)
+	metaRefreshURLPattern = regexp.MustCompile(`(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*['"]?(https?://[^"'\s>]{10,1000})`)
 )
 
 // EncodePNG 在本地内存将内容编码为 PNG 二维码字节（带标准白边）。
@@ -214,6 +223,134 @@ func AlipayDeepLink(content string) string {
 	return ""
 }
 
+// ExtractInterstitialRedirect 从轻量收银台中转页提取一次性 JS / meta 跳转地址。
+// 仅在页面较短（< 8 KiB）时生效，避免误匹配正式二维码页里的移动端检测逻辑。
+func ExtractInterstitialRedirect(body []byte) string {
+	if len(body) == 0 || len(body) > 8192 {
+		return ""
+	}
+	text := unescapeJSString(string(body))
+	if m := jsLocationJumpPattern.FindStringSubmatch(text); m != nil {
+		return SanitizeHTTPURL(html.UnescapeString(m[1]))
+	}
+	if m := metaRefreshURLPattern.FindStringSubmatch(string(body)); m != nil {
+		return SanitizeHTTPURL(html.UnescapeString(m[1]))
+	}
+	return ""
+}
+
+func extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway string, now time.Time) []domain.PayQR {
+	var out []domain.PayQR
+	expires := parseRemainingExpiry(jsText, now)
+	if expires.IsZero() {
+		expires = now.Add(14 * time.Minute)
+	}
+
+	// 1. <img src="/wxcode.images?wxurl=http%3A%2F%2F..."> 解码真实二维码内容
+	for _, m := range imgQRParamPattern.FindAllStringSubmatch(rawHTML, 4) {
+		rawSrc := html.UnescapeString(strings.TrimSpace(m[1]))
+		parsed, err := url.Parse(rawSrc)
+		if err != nil {
+			continue
+		}
+		q := parsed.Query()
+		for _, key := range []string{"wxurl", "qrurl", "url", "text", "data"} {
+			val := strings.TrimSpace(q.Get(key))
+			if val == "" {
+				continue
+			}
+			if decoded, err := url.QueryUnescape(val); err == nil && decoded != "" {
+				val = decoded
+			}
+			if qr, ok := buildDirectCashierQR(val, rawHTML, baseURL, gateway, now, expires); ok {
+				out = append(out, qr)
+				break
+			}
+		}
+	}
+
+	// 2. var scanUrl = 'https://.../pay/id/....html?go=1'
+	if len(out) == 0 {
+		for _, m := range jsScanURLPattern.FindAllStringSubmatch(jsText, 4) {
+			candidate := html.UnescapeString(strings.TrimSpace(m[1]))
+			if qr, ok := buildDirectCashierQR(candidate, rawHTML, baseURL, gateway, now, expires); ok {
+				out = append(out, qr)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func buildDirectCashierQR(candidate, rawHTML, baseURL, gateway string, now, expires time.Time) (domain.PayQR, bool) {
+	cleaned, ok := SanitizeContent(candidate)
+	if !ok {
+		return domain.PayQR{}, false
+	}
+	if qr, ok := buildNativeFromURL(cleaned, gateway, now); ok {
+		return qr, true
+	}
+	if SanitizeHTTPURL(cleaned) == "" || SameOrigin(cleaned, baseURL) {
+		return domain.PayQR{}, false
+	}
+	gw := strings.ToLower(gateway)
+	switch {
+	case strings.Contains(gw, "alipay") || strings.Contains(gw, "zfb"):
+		deepLink := AlipayDeepLink(cleaned)
+		if deepLink == "" {
+			deepLink = SanitizeDeepLink("alipays://platformapi/startapp?saId=10000007&qrcode=" + url.QueryEscape(cleaned))
+		}
+		return domain.PayQR{
+			Kind:      domain.PayQRAlipay,
+			Label:     "支付宝扫码",
+			Gateway:   gateway,
+			Content:   cleaned,
+			DeepLink:  deepLink,
+			Native:    true,
+			Note:      "打开支付宝扫一扫直接付款（第三方聚合收银台直码）",
+			FetchedAt: now,
+			ExpiresAt: expires,
+		}, true
+	case strings.Contains(gw, "wechat") || strings.Contains(gw, "wx") || strings.Contains(rawHTML, "微信支付"):
+		return domain.PayQR{
+			Kind:      domain.PayQRWechat,
+			Label:     "微信扫码",
+			Gateway:   gateway,
+			Content:   cleaned,
+			Native:    true,
+			Note:      "打开微信扫一扫直接付款（聚合收银台直码，免登录商家后台）",
+			FetchedAt: now,
+			ExpiresAt: expires,
+		}, true
+	default:
+		return domain.PayQR{
+			Kind:      domain.PayQRCashier,
+			Label:     "收银台扫码",
+			Gateway:   gateway,
+			Content:   cleaned,
+			Native:    true,
+			Note:      "免登录商家后台，手机扫码直接支付",
+			FetchedAt: now,
+			ExpiresAt: expires,
+		}, true
+	}
+}
+
+func parseRemainingExpiry(jsText string, now time.Time) time.Time {
+	m := jsRemainingSecPattern.FindStringSubmatch(jsText)
+	if m == nil {
+		return time.Time{}
+	}
+	var sec int
+	for _, ch := range m[1] {
+		sec = sec*10 + int(ch-'0')
+	}
+	if sec < 30 || sec > 7200 {
+		return time.Time{}
+	}
+	return now.Add(time.Duration(sec) * time.Second)
+}
+
 // ExtractFromResponse 从收银台或账单页响应中提取支付二维码。
 //
 // 优先级：
@@ -262,6 +399,11 @@ func ExtractFromResponse(pageURL string, body []byte, baseURL, gateway string) [
 		if qr, ok := classifyCandidate(m[1], baseURL, gateway, now, true); ok {
 			out = append(out, qr)
 		}
+	}
+
+	// 3b. 仅在已跨域离开商家站的第三方收银台页上，解析二维码图片参数（如 wxcode.images?wxurl=...）与 JS scanUrl
+	if !hasNative(out) && pageURL != "" && !SameOrigin(pageURL, baseURL) {
+		out = append(out, extractThirdPartyCashierQRs(rawHTML, jsText, pageURL, baseURL, gateway, now)...)
 	}
 
 	// 4. 若还没找到原生码，但 pageURL 本身已跳到外部托管收银台，返回免登收银台直链二维码

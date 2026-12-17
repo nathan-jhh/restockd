@@ -1,6 +1,7 @@
 package usvps24
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/PuerkitoBio/goquery"
 
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/fetch"
@@ -127,7 +130,7 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 
 	// 若未指定切换新网关且下单时已拿到非 Stripe 的外部托管收银台 URL（如钱迹猫），直接拉该页提码，避免重复 POST /pay 触发 paymentPending 冲突
 	if strings.TrimSpace(req.Gateway) == "" && isReusableExternalCashier(req.Result.PayURL, p.baseURL) {
-		if qrs, err := p.extractCashierURL(ctx, env, req.Result.PayURL, "qianjimiao"); err == nil && len(qrs) > 0 {
+		if qrs, err := p.extractCashierURL(ctx, env, req.Result.PayURL, "qianjimiao", false); err == nil && len(qrs) > 0 {
 			return provider.PayQRResolution{QRs: qrs, InvoiceID: invoiceID}, nil
 		}
 	}
@@ -168,13 +171,14 @@ func (p *Provider) ResolvePayQRs(ctx context.Context, env provider.Env, req prov
 		return provider.PayQRResolution{}, fmt.Errorf("invoice pay http %d", resp.StatusCode)
 	}
 
-	// Inertia 外跳到外部收银台（钱迹猫 / Stripe）或会话失效跳转 /login
+	// Inertia 外跳到外部收银台（钱迹猫 / Stripe）或同源收银台页 /payment/qianjimiao/checkout/{id}
 	if location := strings.TrimSpace(resp.Header.Get("X-Inertia-Location")); location != "" {
 		resolved := resolveAgainst(p.baseURL, location)
 		if payqr.SameOrigin(resolved, p.baseURL) && strings.Contains(strings.ToLower(resolved), "/login") {
 			return provider.PayQRResolution{}, provider.ErrSessionExpired
 		}
-		qrs, extErr := p.extractCashierURL(ctx, env, resolved, target)
+		wantAll := strings.TrimSpace(req.Gateway) == ""
+		qrs, extErr := p.extractCashierURL(ctx, env, resolved, target, wantAll)
 		if extErr != nil {
 			return provider.PayQRResolution{}, extErr
 		}
@@ -242,7 +246,14 @@ func (p *Provider) postInvoicePay(ctx context.Context, env provider.Env, invoice
 	return resp, nil
 }
 
-func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targetURL, gateway string) ([]domain.PayQR, error) {
+type launchForm struct {
+	Action  string
+	Channel string
+	Gateway string
+	Values  url.Values
+}
+
+func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targetURL, gateway string, wantAllChannels bool) ([]domain.PayQR, error) {
 	if targetURL == "" {
 		return nil, nil
 	}
@@ -258,21 +269,34 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 	if env.Session != nil {
 		ua = env.Session.UserAgent()
 	}
-	for hop := 0; hop < 3; hop++ {
+	// 一旦发生跨域跳转，锁定为纯空 Cookie 会话，绝不再复用商家认证会话
+	crossedOrigin := false
+	for hop := 0; hop < 6; hop++ {
 		safeURL, valErr := payqr.ValidateFetchURL(current, p.baseURL)
 		if valErr != nil {
 			return nil, nil
 		}
-		if payqr.SameOrigin(safeURL, p.baseURL) && strings.Contains(strings.ToLower(safeURL), "/login") {
+		sameOrigin := !crossedOrigin && payqr.SameOrigin(safeURL, p.baseURL)
+		if sameOrigin && strings.Contains(strings.ToLower(safeURL), "/login") {
 			return nil, provider.ErrSessionExpired
 		}
-		extSess, sessErr := fetch.NewSession(safeURL, nil, ua)
-		if sessErr != nil {
-			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+		var reqSess *fetch.Session
+		if sameOrigin && env.Session != nil {
+			reqSess = env.Session
+		} else {
+			crossedOrigin = true
+			var sessErr error
+			reqSess, sessErr = fetch.NewSession(safeURL, nil, ua)
+			if sessErr != nil {
+				return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+			}
 		}
-		resp, err := env.Client.Do(ctx, extSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
+		resp, err := env.Client.Do(ctx, reqSess, &fetch.Request{Method: http.MethodGet, URL: safeURL, NoRedirect: true})
 		if err != nil {
 			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
+		}
+		if sameOrigin && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == 419) {
+			return nil, provider.ErrSessionExpired
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			loc := strings.TrimSpace(resp.Header.Get("Location"))
@@ -292,12 +316,188 @@ func (p *Provider) extractCashierURL(ctx context.Context, env provider.Env, targ
 		if resp.StatusCode >= http.StatusBadRequest {
 			return payqr.FallbackFromPayURL(safeURL, p.baseURL, gateway), nil
 		}
-		if qrs := payqr.ExtractFromResponse(cmp.Or(resp.URL, safeURL), resp.Body, p.baseURL, gateway); len(qrs) > 0 {
+		// 同源钱迹猫收银台页：解析 launch 表单并提交到对应支付通道（自动模式双码提取：支付宝 + 微信）
+		if sameOrigin {
+			if forms := parseQianjimiaoLaunchForms(resp.Body, safeURL, p.baseURL); len(forms) > 0 {
+				chosen := selectLaunchForms(forms, gateway, wantAllChannels)
+				var combined []domain.PayQR
+				for _, form := range chosen {
+					qrs, launchErr := p.submitLaunchForm(ctx, env, safeURL, form)
+					if launchErr != nil {
+						if launchErr == provider.ErrSessionExpired {
+							return nil, launchErr
+						}
+						continue
+					}
+					combined = append(combined, qrs...)
+				}
+				if normalized := payqr.Normalize(combined); len(normalized) > 0 {
+					return normalized, nil
+				}
+			}
+		}
+		// 跨域收银台响应：优先直接提取原生/直码；若为轻量 JS/meta 中转页则继续跟进
+		finalURL := cmp.Or(resp.URL, safeURL)
+		if qrs := payqr.ExtractFromResponse(finalURL, resp.Body, p.baseURL, gateway); len(qrs) > 0 {
+			if hasNativeQR(qrs) {
+				return qrs, nil
+			}
+			if !sameOrigin {
+				if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" && jump != safeURL {
+					current = jump
+					continue
+				}
+			}
 			return qrs, nil
 		}
-		return payqr.FallbackFromPayURL(cmp.Or(resp.URL, safeURL), p.baseURL, gateway), nil
+		if !sameOrigin {
+			if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" && jump != safeURL {
+				current = jump
+				continue
+			}
+		}
+		return payqr.FallbackFromPayURL(finalURL, p.baseURL, gateway), nil
 	}
 	return payqr.FallbackFromPayURL(current, p.baseURL, gateway), nil
+}
+
+func (p *Provider) submitLaunchForm(ctx context.Context, env provider.Env, referer string, form launchForm) ([]domain.PayQR, error) {
+	safeAction, err := payqr.ValidateFetchURL(form.Action, p.baseURL)
+	if err != nil || !payqr.SameOrigin(safeAction, p.baseURL) {
+		return nil, nil
+	}
+	resp, err := env.Client.Do(ctx, env.Session, &fetch.Request{
+		Method:     http.MethodPost,
+		URL:        safeAction,
+		Form:       form.Values,
+		Header:     http.Header{"Referer": {referer}},
+		NoRedirect: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == 419 {
+		return nil, provider.ErrSessionExpired
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc == "" {
+			return nil, nil
+		}
+		next := resolveAgainst(safeAction, loc)
+		if payqr.SameOrigin(next, p.baseURL) && strings.Contains(strings.ToLower(next), "/login") {
+			return nil, provider.ErrSessionExpired
+		}
+		return p.extractCashierURL(ctx, env, next, form.Gateway, false)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, nil
+	}
+	if jump := payqr.ExtractInterstitialRedirect(resp.Body); jump != "" {
+		return p.extractCashierURL(ctx, env, jump, form.Gateway, false)
+	}
+	return payqr.ExtractFromResponse(cmp.Or(resp.URL, safeAction), resp.Body, p.baseURL, form.Gateway), nil
+}
+
+func parseQianjimiaoLaunchForms(body []byte, pageURL, baseURL string) []launchForm {
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	if err != nil {
+		return nil
+	}
+	var forms []launchForm
+	doc.Find("form").Each(func(_ int, sel *goquery.Selection) {
+		if !strings.EqualFold(strings.TrimSpace(sel.AttrOr("method", "")), "post") {
+			return
+		}
+		action := strings.TrimSpace(sel.AttrOr("action", ""))
+		if action == "" {
+			return
+		}
+		resolved := resolveAgainst(pageURL, action)
+		if !payqr.SameOrigin(resolved, baseURL) || !strings.Contains(strings.ToLower(resolved), "/payment/qianjimiao/launch/") {
+			return
+		}
+		vals := url.Values{}
+		sel.Find("input[name]").Each(func(_ int, inp *goquery.Selection) {
+			name := strings.TrimSpace(inp.AttrOr("name", ""))
+			if name == "" {
+				return
+			}
+			vals.Set(name, inp.AttrOr("value", ""))
+		})
+		ch := strings.TrimSpace(cmp.Or(vals.Get("channel"), sel.AttrOr("data-qjm-channel", "")))
+		gw := classifyQJMChannel(ch, sel.AttrOr("data-qjm-host", ""))
+		forms = append(forms, launchForm{
+			Action:  resolved,
+			Channel: ch,
+			Gateway: gw,
+			Values:  vals,
+		})
+	})
+	return forms
+}
+
+func classifyQJMChannel(channel, hostHint string) string {
+	s := strings.ToLower(channel + " " + hostHint)
+	switch {
+	case strings.Contains(s, "微信") || strings.Contains(s, "wechat") || strings.Contains(s, "wpay"):
+		return "qianjimiao.wechat"
+	case strings.Contains(s, "支付宝") || strings.Contains(s, "alipay") || strings.Contains(s, "zpay"):
+		return "qianjimiao.alipay"
+	default:
+		return "qianjimiao"
+	}
+}
+
+func selectLaunchForms(forms []launchForm, gateway string, wantAll bool) []launchForm {
+	if wantAll {
+		// 支付宝优先，微信其次，每类只提交一次
+		var alipay, wechat, other []launchForm
+		for _, f := range forms {
+			switch f.Gateway {
+			case "qianjimiao.alipay":
+				if len(alipay) == 0 {
+					alipay = append(alipay, f)
+				}
+			case "qianjimiao.wechat":
+				if len(wechat) == 0 {
+					wechat = append(wechat, f)
+				}
+			default:
+				other = append(other, f)
+			}
+		}
+		out := append(alipay, wechat...)
+		if len(out) == 0 {
+			out = other
+		}
+		return out
+	}
+	lower := strings.ToLower(gateway)
+	want := ""
+	switch {
+	case strings.Contains(lower, "wechat") || strings.Contains(lower, "wx"):
+		want = "qianjimiao.wechat"
+	case strings.Contains(lower, "alipay"):
+		want = "qianjimiao.alipay"
+	}
+	if want != "" {
+		for _, f := range forms {
+			if f.Gateway == want {
+				return []launchForm{f}
+			}
+		}
+	}
+	return forms[:1]
+}
+
+func hasNativeQR(qrs []domain.PayQR) bool {
+	for _, qr := range qrs {
+		if qr.Native {
+			return true
+		}
+	}
+	return false
 }
 
 func isStripeHost(rawURL string) bool {
