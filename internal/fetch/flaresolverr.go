@@ -154,12 +154,12 @@ func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Requ
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("flaresolverr: %v", err)
+		return nil, fmt.Errorf("flaresolverr: %s", redactFlarePathToken(err.Error()))
 	}
 	defer httpResp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxBodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("flaresolverr: read: %v", err)
+		return nil, fmt.Errorf("flaresolverr: read: %s", redactFlarePathToken(err.Error()))
 	}
 	var parsed flareResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -211,4 +211,30 @@ func filterCookiesForURL(cookies []*http.Cookie, rawURL string) []*http.Cookie {
 		}
 	}
 	return out
+}
+
+// redactFlarePathToken 隐去错误文本中的 /t/<token> 路径段，避免调用失败时把鉴权令牌写进日志或事件。
+func redactFlarePathToken(raw string) string {
+	if !strings.Contains(raw, "/t/") {
+		return raw
+	}
+	var b strings.Builder
+	s := raw
+	for {
+		i := strings.Index(s, "/t/")
+		if i < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:i+3])
+		rest := s[i+3:]
+		end := strings.IndexAny(rest, "/ \"'?)&\t\r\n")
+		if end < 0 {
+			b.WriteString("******")
+			break
+		}
+		b.WriteString("******")
+		s = rest[end:]
+	}
+	return b.String()
 }

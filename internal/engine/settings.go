@@ -126,6 +126,7 @@ func (s Settings) Redacted() Settings {
 	s.Bark.DeviceURLs = mask(s.Bark.DeviceURLs)
 	s.Feishu.WebhookURL = mask(s.Feishu.WebhookURL)
 	s.Feishu.Secret = mask(s.Feishu.Secret)
+	s.Solver.FlareSolverrURL = redactPathTokenURL(s.Solver.FlareSolverrURL)
 	s.Solver.ExternalToken = mask(s.Solver.ExternalToken)
 	proxies := make([]egress.Proxy, len(s.Egress.Proxies))
 	for i, proxy := range s.Egress.Proxies {
@@ -145,6 +146,7 @@ func (s Settings) withSecretsFrom(current Settings) Settings {
 	s.Bark.DeviceURLs = keep(s.Bark.DeviceURLs, current.Bark.DeviceURLs)
 	s.Feishu.WebhookURL = keep(s.Feishu.WebhookURL, current.Feishu.WebhookURL)
 	s.Feishu.Secret = keep(s.Feishu.Secret, current.Feishu.Secret)
+	s.Solver.FlareSolverrURL = mergePathTokenURL(s.Solver.FlareSolverrURL, current.Solver.FlareSolverrURL)
 	s.Solver.ExternalToken = keep(s.Solver.ExternalToken, current.Solver.ExternalToken)
 	stored := map[string]string{}
 	for _, proxy := range current.Egress.Proxies {
@@ -236,6 +238,53 @@ func mergeProxyURL(incoming, stored string) string {
 		}
 	}
 	return parsed.String()
+}
+
+// redactPathTokenURL 隐去类似 http://127.0.0.1:8190/t/<token> 里的路径令牌。
+func redactPathTokenURL(raw string) string {
+	idx := strings.Index(raw, "/t/")
+	if idx < 0 {
+		return raw
+	}
+	rest := raw[idx+3:]
+	if rest == "" {
+		return raw
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		if slash == 0 {
+			return raw
+		}
+		return raw[:idx+3] + SecretMask + rest[slash:]
+	}
+	return raw[:idx+3] + SecretMask
+}
+
+// mergePathTokenURL 回写带 /t/****** 打码地址时还原 stored 中的路径令牌。
+func mergePathTokenURL(incoming, stored string) string {
+	const marker = "/t/" + SecretMask
+	idx := strings.Index(incoming, marker)
+	if idx < 0 {
+		return incoming
+	}
+	after := incoming[idx+len(marker):]
+	if after != "" && !strings.HasPrefix(after, "/") {
+		return incoming
+	}
+	sIdx := strings.Index(stored, "/t/")
+	if sIdx < 0 {
+		return incoming
+	}
+	sRest := stored[sIdx+3:]
+	var storedTok string
+	if slash := strings.IndexByte(sRest, '/'); slash >= 0 {
+		storedTok = sRest[:slash]
+	} else {
+		storedTok = sRest
+	}
+	if storedTok == "" || storedTok == SecretMask {
+		return incoming
+	}
+	return incoming[:idx+3] + storedTok + after
 }
 
 // Settings 当前设置副本（含密钥，对外请用 Redacted）。

@@ -131,3 +131,28 @@ func TestSolverOverlayKeepsDefaultsForEmptyFields(t *testing.T) {
 		t.Fatalf("non-empty fields must override: %+v", got)
 	}
 }
+
+func TestFlareSolverrPathTokenRedactionRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	engine, _ := newSettingsEngine(t)
+	settings := DefaultSettings()
+	settings.Solver.FlareSolverrURL = "http://127.0.0.1:8190/t/secret_tok_abc"
+	if err := engine.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	redacted := engine.Settings().Redacted()
+	if redacted.Solver.FlareSolverrURL != "http://127.0.0.1:8190/t/******" {
+		t.Fatalf("unexpected redacted flaresolverr_url: %q", redacted.Solver.FlareSolverrURL)
+	}
+	// Round-trip save with masked URL must preserve real token.
+	if err := engine.SaveSettings(ctx, redacted); err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.Settings().Solver.FlareSolverrURL; got != "http://127.0.0.1:8190/t/secret_tok_abc" {
+		t.Fatalf("round-trip lost path token: %q", got)
+	}
+	// Non-token URL remains untouched.
+	if got := redactPathTokenURL("http://127.0.0.1:8191"); got != "http://127.0.0.1:8191" {
+		t.Fatalf("plain URL modified: %q", got)
+	}
+}
