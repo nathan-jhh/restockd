@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -466,9 +467,19 @@ func (c *Client) fallbackReason(ctx context.Context, req *fetch.Request, route R
 		c.Health.cool(key, connectCooldown)
 		return "connect failed", true
 	}
-	if idempotent(req.Method) && isNetworkError(err) {
-		// 请求可能已到达站点；只有幂等请求可以安全重发。
-		return "network error", true
+	if idempotent(req.Method) {
+		var flareProxy *fetch.FlareProxyError
+		if errors.As(err, &flareProxy) {
+			c.Health.cool(coolKey{route: route.ID, scope: hostOf(req.URL)}, connectCooldown)
+			return "browser proxy error", true
+		}
+		if isNetworkError(err) {
+			// 请求可能已到达站点；只有幂等请求可以安全重发。
+			// 经由本地代理时 TCP/CONNECT 秒通，上游节点断流会落入本分支：按「出口 + host」短暂冷却，
+			// 避免同一轮后续请求立刻回撞故障节点触发 cf_clearance 乒乓失效与总超时。
+			c.Health.cool(coolKey{route: route.ID, scope: hostOf(req.URL)}, connectCooldown)
+			return "network error", true
+		}
 	}
 	return "", false
 }
@@ -503,8 +514,11 @@ func proxyFault(route Route, err error) bool {
 	return errors.As(err, &opErr) && (opErr.Op == "proxyconnect" || strings.HasPrefix(opErr.Op, "socks"))
 }
 
-// isNetworkError 传输层错误（含超时、连接被重置），不含 HTTP 状态与质询。
+// isNetworkError 传输层错误（含超时、连接被重置、读正文截断 EOF），不含 HTTP 状态与质询。
 func isNetworkError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true

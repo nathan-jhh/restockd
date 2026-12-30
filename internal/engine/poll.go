@@ -15,11 +15,10 @@ import (
 	"github.com/genguzzz/restockd/internal/store"
 )
 
-const (
-	maxBackoff = 10 * time.Minute
-	// pollTimeout 单次轮询上限，须容得下一次 FlareSolverr 过质询（flareTimeout）再加几个页面。
-	pollTimeout = 180 * time.Second
-)
+const maxBackoff = 10 * time.Minute
+
+// pollTimeout 单次轮询上限，须容得下一次 FlareSolverr 过质询（flareTimeout）再加几个页面。
+var pollTimeout = 180 * time.Second
 
 // siteRunner 单站点调度协程。
 type siteRunner struct {
@@ -283,8 +282,8 @@ func (r *siteRunner) minGap(interval time.Duration) time.Duration {
 }
 
 // pollSite 抓取目录 → 比对 → 落库 → 广播 → 触发关注规则，返回商品数。
-func (e *Engine) pollSite(ctx context.Context, runner *siteRunner) (int, error) {
-	ctx, cancel := context.WithTimeout(ctx, pollTimeout)
+func (e *Engine) pollSite(parentCtx context.Context, runner *siteRunner) (int, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, pollTimeout)
 	defer cancel()
 	site, err := e.store.GetSite(ctx, runner.site.ID)
 	if err != nil {
@@ -302,8 +301,14 @@ func (e *Engine) pollSite(ctx context.Context, runner *siteRunner) (int, error) 
 		})
 	}
 	if err != nil {
-		e.markPollResult(ctx, site.ID, err, nil)
-		e.reportPollError(ctx, site, err)
+		if parentCtx.Err() != nil {
+			return 0, err
+		}
+		// pollTimeout 触发取消后，使用独立短超时上下文落库与记事件，避免 save event: context deadline exceeded。
+		recordCtx, recordCancel := context.WithTimeout(parentCtx, 5*time.Second)
+		defer recordCancel()
+		e.markPollResult(recordCtx, site.ID, err, nil)
+		e.reportPollError(recordCtx, site, err)
 		return 0, err
 	}
 	previous, err := e.store.ListProducts(ctx, site.ID)

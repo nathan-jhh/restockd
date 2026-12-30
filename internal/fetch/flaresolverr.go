@@ -33,6 +33,17 @@ type FlareSolverrClient struct {
 // ErrFlareProxyRequired 仅代理策略下，交给 FlareSolverr 的请求没有代理地址。
 var ErrFlareProxyRequired = errors.New("flaresolverr: proxy required (direct egress disabled)")
 
+// FlareProxyError 浏览器过质询时，经由当前代理访问目标站点发生网络/代理断连或过盾超时。
+// 这类错误通常是当前出口节点自身丢包、断流或被该出口路由阻断所致，与 FlareSolverr 服务本身无关，
+// 出口层可据此对幂等请求切换至下一个出口并短暂冷却故障出口。
+type FlareProxyError struct {
+	Message string
+}
+
+func (e *FlareProxyError) Error() string {
+	return "flaresolverr: " + e.Message
+}
+
 // NewFlareSolverrClient endpoint 形如 http://127.0.0.1:8191；默认串行（maxConcurrent=1）。
 func NewFlareSolverrClient(endpoint string, maxTimeout time.Duration) *FlareSolverrClient {
 	return NewFlareSolverrClientWithLimit(endpoint, maxTimeout, 1)
@@ -166,7 +177,11 @@ func (c *FlareSolverrClient) Do(ctx context.Context, session *Session, req *Requ
 		return nil, fmt.Errorf("flaresolverr: decode: %w", err)
 	}
 	if parsed.Status != "ok" {
-		return nil, fmt.Errorf("flaresolverr: %s", parsed.Message)
+		msg := redactFlarePathToken(parsed.Message)
+		if isFlareRetryableStatus(httpResp.StatusCode) && isFlareProxyErrorMessage(msg) {
+			return nil, &FlareProxyError{Message: msg}
+		}
+		return nil, fmt.Errorf("flaresolverr: %s", msg)
 	}
 	if session != nil {
 		session.SetUserAgent(parsed.Solution.UserAgent)
@@ -237,4 +252,40 @@ func redactFlarePathToken(raw string) string {
 		s = rest[end:]
 	}
 	return b.String()
+}
+
+// isFlareRetryableStatus 排除中台/求解器自身的鉴权、参数、策略拒绝及限流/过载错误，
+// 避免把 400/401/403/404/409/429/503 误判为出口代理故障去无意义遍历全部出口。
+func isFlareRetryableStatus(code int) bool {
+	if code >= http.StatusBadRequest && code < http.StatusInternalServerError {
+		return false
+	}
+	return code != http.StatusServiceUnavailable
+}
+
+// isFlareProxyErrorMessage 判断浏览器过质询报错是否属于代理/网络断连或过盾超时。
+func isFlareProxyErrorMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, token := range []string{
+		"net::err_connection_closed",
+		"net::err_timed_out",
+		"net::err_connection_reset",
+		"net::err_connection_aborted",
+		"net::err_connection_refused",
+		"net::err_proxy_",
+		"net::err_tunnel_",
+		"net::err_socket_",
+		"net::err_empty_response",
+		"net::err_name_not_resolved",
+		"net::err_ssl_protocol_error",
+		"net::err_http2_protocol_error",
+		"cloudflare challenge not solved",
+		"page did not settle",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return strings.Contains(lower, "timeout") && strings.Contains(lower, "exceeded")
 }

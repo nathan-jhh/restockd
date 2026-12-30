@@ -3,6 +3,7 @@ package egress
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -407,5 +408,178 @@ func TestThirdPartyFailureDoesNotCoolRoutes(t *testing.T) {
 	}
 	if wait := health.Cooling("shop", "p1", "https://cashier.example/pay"); wait != 0 {
 		t.Fatalf("route must not be cooled, got %v", wait)
+	}
+}
+
+func TestUnexpectedEOFFallbackAndCooldown(t *testing.T) {
+	health := NewHealth()
+	primary := &stubClient{result: func(req *fetch.Request) (*fetch.Response, error) {
+		if strings.Contains(req.URL, "other.test") {
+			return ok()
+		}
+		return nil, fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)
+	}}
+	backup := &stubClient{result: func(*fetch.Request) (*fetch.Response, error) { return ok() }}
+	client := &Client{
+		SiteID: "dmit",
+		Routes: []Route{
+			{ID: "r3s-n02", Client: primary, Proxy: "http://192.168.31.100:7921"},
+			{ID: "r3s-n10", Client: backup, Proxy: "http://192.168.31.100:7929"},
+		},
+		Health: health,
+	}
+	session, _ := fetch.NewSession("https://www.dmit.io", nil, "")
+
+	// 1) GET 遇到 wrapped io.ErrUnexpectedEOF 应回退并按 host 短冷却故障出口。
+	if _, err := client.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://www.dmit.io/cart.php"}); err != nil {
+		t.Fatalf("expected fallback on unexpected EOF: %v", err)
+	}
+	if primary.calls != 1 || backup.calls != 1 {
+		t.Fatalf("want primary=1 backup=1, got %d/%d", primary.calls, backup.calls)
+	}
+	if wait := health.Cooling("dmit", "r3s-n02", "https://www.dmit.io/cart.php?pid=183"); wait <= 0 {
+		t.Fatalf("expected primary route to be cooled for www.dmit.io, got %v", wait)
+	}
+
+	// 2) 同轮后续请求直接跳过冷却中的主出口，避免回撞坏节点。
+	if _, err := client.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://www.dmit.io/cart.php?pid=183"}); err != nil {
+		t.Fatalf("expected second GET to succeed on backup: %v", err)
+	}
+	if primary.calls != 1 || backup.calls != 2 {
+		t.Fatalf("cooled primary must be skipped on subsequent request: primary=%d backup=%d", primary.calls, backup.calls)
+	}
+
+	// 3) 冷却仅作用于故障 host，其它站点照常使用该出口。
+	if _, err := client.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://other.test/"}); err != nil {
+		t.Fatalf("other host should still use primary: %v", err)
+	}
+	if primary.calls != 2 {
+		t.Fatalf("expected primary to serve other.test, got calls=%d", primary.calls)
+	}
+
+	// 4) 非幂等 POST 遇到 unexpected EOF 绝不换线重发。
+	postPrimary := &stubClient{result: func(*fetch.Request) (*fetch.Response, error) {
+		return nil, fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)
+	}}
+	postBackup := &stubClient{result: func(*fetch.Request) (*fetch.Response, error) { return ok() }}
+	postClient := &Client{
+		SiteID: "dmit",
+		Routes: []Route{
+			{ID: "r3s-n02", Client: postPrimary, Proxy: "http://192.168.31.100:7921"},
+			{ID: "r3s-n10", Client: postBackup, Proxy: "http://192.168.31.100:7929"},
+		},
+		Health: NewHealth(),
+	}
+	if _, err := postClient.Do(context.Background(), session, &fetch.Request{Method: http.MethodPost, URL: "https://www.dmit.io/cart.php?a=checkout"}); err == nil || postBackup.calls != 0 {
+		t.Fatalf("POST must not fall back on unexpected EOF: err=%v backup=%d", err, postBackup.calls)
+	}
+}
+
+type scriptBrowser struct {
+	do func(ctx context.Context, session *fetch.Session, req *fetch.Request, proxyURL string) (*fetch.Response, error)
+}
+
+func (b *scriptBrowser) Do(ctx context.Context, session *fetch.Session, req *fetch.Request, proxyURL string) (*fetch.Response, error) {
+	return b.do(ctx, session, req, proxyURL)
+}
+
+func TestFlareProxyErrorFallbackAndCooldownPreventsPingPong(t *testing.T) {
+	health := NewHealth()
+	session, _ := fetch.NewSession("https://www.dmit.io", nil, "")
+
+	badHTTP := &stubClient{result: func(req *fetch.Request) (*fetch.Response, error) {
+		return &fetch.Response{StatusCode: 403}, &fetch.ChallengeError{Kind: "cloudflare", URL: req.URL}
+	}}
+	goodHTTP := &stubClient{result: func(req *fetch.Request) (*fetch.Response, error) {
+		if session.Cookie(cfClearance) == "good-cookie" {
+			return &fetch.Response{StatusCode: 200, Body: []byte("ok")}, nil
+		}
+		return &fetch.Response{StatusCode: 403}, &fetch.ChallengeError{Kind: "cloudflare", URL: req.URL}
+	}}
+
+	browserCalls := map[string]int{}
+	browser := &scriptBrowser{do: func(_ context.Context, s *fetch.Session, _ *fetch.Request, proxyURL string) (*fetch.Response, error) {
+		browserCalls[proxyURL]++
+		if proxyURL == "http://192.168.31.100:7921" {
+			return nil, &fetch.FlareProxyError{Message: "Error: Page.goto: net::ERR_CONNECTION_CLOSED"}
+		}
+		s.SetCookies([]*http.Cookie{{Name: cfClearance, Value: "good-cookie"}})
+		return &fetch.Response{StatusCode: 200, Body: []byte("solved")}, nil
+	}}
+
+	client := &Client{
+		SiteID: "dmit",
+		Routes: []Route{
+			{ID: "r3s-n02", Client: badHTTP, Proxy: "http://192.168.31.100:7921"},
+			{ID: "r3s-n10", Client: goodHTTP, Proxy: "http://192.168.31.100:7929"},
+		},
+		Health:  health,
+		Browser: browser,
+	}
+
+	// 第 1 次请求：n02 浏览器断连 -> 自动换到 n10 过盾并冷却 n02。
+	resp, err := client.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://www.dmit.io/cart.php"})
+	if err != nil || string(resp.Body) != "solved" {
+		t.Fatalf("expected fallback solve via n10: err=%v resp=%+v", err, resp)
+	}
+	if browserCalls["http://192.168.31.100:7921"] != 1 || browserCalls["http://192.168.31.100:7929"] != 1 {
+		t.Fatalf("unexpected browser calls: %+v", browserCalls)
+	}
+
+	// 同轮后续 3 个 extra pid 请求直接复用 n10 与 good-cookie，零回撞 n02、零重复开浏览器。
+	for _, pid := range []string{"183", "186", "188"} {
+		resp, err := client.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://www.dmit.io/cart.php?a=add&pid=" + pid})
+		if err != nil || string(resp.Body) != "ok" {
+			t.Fatalf("pid %s failed: err=%v resp=%+v", pid, err, resp)
+		}
+	}
+	if badHTTP.calls != 1 {
+		t.Fatalf("n02 must stay cooled for subsequent pids, got calls=%d", badHTTP.calls)
+	}
+	if browserCalls["http://192.168.31.100:7929"] != 1 {
+		t.Fatalf("must reuse cf_clearance without reopening browser, got %+v", browserCalls)
+	}
+
+	// 非代理类的 FlareSolverr 错误（如鉴权 401）不换线、不冷却。
+	authFailBrowser := &scriptBrowser{do: func(context.Context, *fetch.Session, *fetch.Request, string) (*fetch.Response, error) {
+		return nil, errors.New("flaresolverr: unauthorized")
+	}}
+	authHTTP1 := &stubClient{result: func(req *fetch.Request) (*fetch.Response, error) {
+		return &fetch.Response{StatusCode: 403}, &fetch.ChallengeError{Kind: "cloudflare", URL: req.URL}
+	}}
+	authHTTP2 := &stubClient{result: func(*fetch.Request) (*fetch.Response, error) { return ok() }}
+	authHealth := NewHealth()
+	authClient := &Client{
+		SiteID: "dmit",
+		Routes: []Route{
+			{ID: "r3s-n02", Client: authHTTP1, Proxy: "http://192.168.31.100:7921"},
+			{ID: "r3s-n10", Client: authHTTP2, Proxy: "http://192.168.31.100:7929"},
+		},
+		Health:  authHealth,
+		Browser: authFailBrowser,
+	}
+	if _, err := authClient.Do(context.Background(), session, &fetch.Request{Method: http.MethodGet, URL: "https://www.dmit.io/cart.php"}); err == nil || authHTTP2.calls != 0 {
+		t.Fatalf("non-proxy flaresolverr error must not fall back: err=%v backup=%d", err, authHTTP2.calls)
+	}
+	if wait := authHealth.Cooling("dmit", "r3s-n02", "https://www.dmit.io/cart.php"); wait != 0 {
+		t.Fatalf("non-proxy flaresolverr error must not cool route, got %v", wait)
+	}
+
+	// 非幂等 POST 遇到 FlareProxyError 绝不换线重发。
+	postHTTP1 := &stubClient{result: func(req *fetch.Request) (*fetch.Response, error) {
+		return &fetch.Response{StatusCode: 403}, &fetch.ChallengeError{Kind: "cloudflare", URL: req.URL}
+	}}
+	postHTTP2 := &stubClient{result: func(*fetch.Request) (*fetch.Response, error) { return ok() }}
+	postClient := &Client{
+		SiteID: "dmit",
+		Routes: []Route{
+			{ID: "r3s-n02", Client: postHTTP1, Proxy: "http://192.168.31.100:7921"},
+			{ID: "r3s-n10", Client: postHTTP2, Proxy: "http://192.168.31.100:7929"},
+		},
+		Health:  NewHealth(),
+		Browser: browser,
+	}
+	if _, err := postClient.Do(context.Background(), session, &fetch.Request{Method: http.MethodPost, URL: "https://www.dmit.io/cart.php", Form: url.Values{"a": {"checkout"}}}); err == nil || postHTTP2.calls != 0 {
+		t.Fatalf("POST must not fall back on FlareProxyError: err=%v backup=%d", err, postHTTP2.calls)
 	}
 }

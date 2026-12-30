@@ -9,6 +9,7 @@ import (
 
 	"github.com/genguzzz/restockd/internal/domain"
 	"github.com/genguzzz/restockd/internal/notify"
+	"github.com/genguzzz/restockd/internal/provider"
 )
 
 type chanNotifier chan notify.Message
@@ -65,5 +66,75 @@ func TestTransientPollErrorStaysQuiet(t *testing.T) {
 	}
 	if _, message := pollRecoveredNotice(site); message != nil {
 		t.Fatal("recovery of a transient failure should not notify")
+	}
+}
+
+func init() {
+	provider.Register(provider.Meta{Kind: "slow", Name: "slow", MinInterval: time.Minute, DefaultInterval: time.Minute, Caps: provider.Capabilities{Catalog: true}}, func(domain.Site) (provider.Provider, error) {
+		return blockingCatalogProvider{}, nil
+	})
+}
+
+type blockingCatalogProvider struct {
+	provider.Provider
+}
+
+func (b blockingCatalogProvider) Meta() provider.Meta {
+	return provider.Meta{Kind: "slow", Name: "slow", MinInterval: time.Minute, DefaultInterval: time.Minute, Caps: provider.Capabilities{Catalog: true}}
+}
+
+func (b blockingCatalogProvider) Catalog(ctx context.Context, _ provider.Env) (domain.Catalog, error) {
+	<-ctx.Done()
+	return domain.Catalog{}, ctx.Err()
+}
+
+// 单轮 pollTimeout 超时后，markPollResult 与 reportPollError 仍应使用独立短超时上下文成功落库。
+func TestPollSiteTimeoutStillRecordsErrorEvent(t *testing.T) {
+	e, st := newSettingsEngine(t)
+	origTimeout := pollTimeout
+	pollTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { pollTimeout = origTimeout })
+
+	site := domain.Site{ID: "dmit-timeout", Kind: "slow", Name: "DMIT", BaseURL: "https://www.dmit.io", Enabled: true}
+	if err := st.SaveSite(context.Background(), site); err != nil {
+		t.Fatal(err)
+	}
+	runner := &siteRunner{site: site, provider: blockingCatalogProvider{}}
+
+	_, err := e.pollSite(context.Background(), runner)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded, got %v", err)
+	}
+
+	gotSite, err := st.GetSite(context.Background(), site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotSite.LastError, "context deadline exceeded") {
+		t.Fatalf("expected site.LastError persisted after pollTimeout, got %q", gotSite.LastError)
+	}
+
+	events, err := st.ListEvents(context.Background(), site.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || events[0].Type != domain.EventPollError {
+		t.Fatalf("expected poll_error event persisted after pollTimeout, got %+v", events)
+	}
+
+	// 若是父上下文取消（停机/重载站点），不应写入伪造的轮询失败事件。
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	site2 := domain.Site{ID: "dmit-cancel", Kind: "slow", Name: "DMIT", BaseURL: "https://www.dmit.io", Enabled: true}
+	if err := st.SaveSite(context.Background(), site2); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = e.pollSite(canceledCtx, &siteRunner{site: site2, provider: blockingCatalogProvider{}})
+	gotSite2, err := st.GetSite(context.Background(), site2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSite2.LastError != "" {
+		t.Fatalf("parent cancel must not record LastError, got %q", gotSite2.LastError)
 	}
 }
